@@ -1,0 +1,63 @@
+telescope: meerkat
+description: "MeerKAT L-band (856-1712 MHz) 64-antenna snapshot transient profile"
+archive:
+  adapter: sarao
+  filename_like: "*.ms*"
+  sub_unit_label: obs
+stage0:
+  enabled: true
+  pre_hooks: []
+  imager: wsclean
+  container: "${OSTRICH_WSCLEAN_SIF:-containers/wsclean.sif}"
+  wsclean_args:
+    size: [4096, 4096]
+    scale: "1.5asec"
+    weight: "briggs -0.3"
+    channels_out: 8
+    join_channels: true
+    fit_spectral_pol: 3
+    niter: 25000
+    auto_threshold: 3.0
+    auto_mask: 5.0
+    mgain: 0.8
+stage1:
+  data_col: CORRECTED_DATA
+  subtract_model: true
+  stokes: ["I"]
+  n_time: auto
+  slab_t: 45
+  n_freq: 16
+  ny: 4096
+  nx: 4096
+  cell_arcsec: 1.5
+  briggs: -0.3
+  weight_padding: 1.2
+  epsilon: 1.0e-4
+  flip_u: false
+  flip_v: true
+  flip_w: false
+  conjugate_vis: false
+storage:
+  default_backend: raw-daos
+  chunk_shape: [45, 1, 256, 256]
+  compression: null
+stage2:
+  tile_size: 512
+  rfi_sigma: 5.0
+  rms_box_px: 299
+  edge_pad_px: 160
+  cont_mask_mjy: 5.0
+  cont_mask_radius_px: 24
+  match_radius_px: 4.0
+  max_candidates: 20
+  cutout_size_px: 128
+  min_chi2: 4.0
+hpc:
+  stage0_nodes: 1
+  stage12_nodes: 8
+  s1_ranks_per_node: 2
+  s1_band_workers: 1
+  s1_frame_workers: 24
+  s1_grid_threads: 1
+  s2_ranks_per_node: 4
+  s2_workers_per_rank: 7

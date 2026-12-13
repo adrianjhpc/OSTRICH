@@ -1,0 +1,63 @@
+telescope: askap
+description: "ASKAP single-beam fast-transient profile (VAST / EMU / RACS)"
+archive:
+  adapter: casda
+  filename_like: "%averaged_cal%"
+  sub_unit_label: beam
+stage0:
+  enabled: true
+  pre_hooks: [askapsoft_rescale, fix_dir]
+  imager: wsclean
+  container: "${OSTRICH_WSCLEAN_SIF:-containers/wsclean.sif}"
+  wsclean_args:
+    size: [3584, 3584]
+    scale: "2asec"
+    weight: "briggs 0.0"
+    channels_out: 4
+    join_channels: true
+    fit_spectral_pol: 2
+    niter: 10000
+    auto_threshold: 3.0
+    auto_mask: 5.0
+    mgain: 0.8
+stage1:
+  data_col: DATA
+  subtract_model: true
+  stokes: ["I"]
+  n_time: auto
+  slab_t: 40
+  n_freq: 8
+  ny: 3584
+  nx: 3584
+  cell_arcsec: 2.0
+  briggs: 0.0
+  weight_padding: 1.2
+  epsilon: 1.0e-4
+  flip_u: false
+  flip_v: true
+  flip_w: false
+  conjugate_vis: false
+storage:
+  default_backend: raw-daos
+  chunk_shape: [40, 1, 256, 256]
+  compression: null
+stage2:
+  tile_size: 512
+  rfi_sigma: 5.0
+  rms_box_px: 299
+  edge_pad_px: 128
+  cont_mask_mjy: 10.0
+  cont_mask_radius_px: 24
+  match_radius_px: 5.0
+  max_candidates: 15
+  cutout_size_px: 128
+  min_chi2: 3.5
+hpc:
+  stage0_nodes: 1
+  stage12_nodes: 8
+  s1_ranks_per_node: 2
+  s1_band_workers: 1
+  s1_frame_workers: 24
+  s1_grid_threads: 1
+  s2_ranks_per_node: 4
+  s2_workers_per_rank: 7
