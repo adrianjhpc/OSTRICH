@@ -14,7 +14,7 @@ from ostrich.config import list_profiles, load_profile
 from ostrich.storage import CubeSpec, open_cube_store
 
 
-class TestOspreySmoke(unittest.TestCase):
+class TestOstrichSmoke(unittest.TestCase):
     def test_profiles_valid(self) -> None:
         names = list_profiles()
         self.assertEqual(names, ["askap", "lofar", "meerkat", "vla"])
@@ -79,6 +79,56 @@ class TestOspreySmoke(unittest.TestCase):
                 [sys.executable, "-m", "ostrich.cli", "--db", str(db), "status"],
             ):
                 subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+    def test_scan_local_and_update_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db = tmp_path / "ledger.db"
+            fake_ms = tmp_path / "scienceData.EMU_2129-04B.SB75059.beam20.ms"
+            fake_ms.mkdir()
+            cands = tmp_path / "candidates.csv"
+            cands.write_text("rank,chi2,coord_icrs\n1,9.42,21h29m00s -04d00m00s\n")
+
+            # Dry-run scan-local should print both Stage 0 and Stage 1+2 sbatch commands
+            res = subprocess.run(
+                [
+                    sys.executable, "-m", "ostrich.cli", "--db", str(db),
+                    "scan-local", "--ms", str(fake_ms), "--keep-scratch", "--dry-run",
+                ],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            self.assertIn("Stage 0", res.stdout)
+            self.assertIn("Stage 1+2", res.stdout)
+
+            # Insert a row and update it via `ostrich update-state`
+            from ostrich.ledger import connect, utc_now
+            conn = connect(db)
+            now = utc_now()
+            conn.execute(
+                "INSERT INTO scans (scan_key, telescope, obs_id, sub_id, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("SB75059_beam20", "askap", "75059", "beam20", "QUEUED", now, now),
+            )
+            conn.commit()
+            conn.close()
+
+            subprocess.run(
+                [
+                    sys.executable, "-m", "ostrich.cli", "--db", str(db),
+                    "update-state", "--scan-key", "SB75059_beam20", "--status", "DONE",
+                    "--n-time", "1800", "--s1-wall", "252", "--s2-wall", "50", "--e2e-wall", "343",
+                    "--candidates-csv", str(cands),
+                ],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+
+            st = subprocess.run(
+                [sys.executable, "-m", "ostrich.cli", "--db", str(db), "status"],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            self.assertIn("SB75059_beam20", st.stdout)
+            self.assertIn("DONE", st.stdout)
+            self.assertIn("9.42", st.stdout)
 
 
 if __name__ == "__main__":

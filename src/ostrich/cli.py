@@ -4,19 +4,28 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 from ostrich import __version__
 from ostrich.archives import ObservationRecord, get_archive_adapter
-from ostrich.config import list_profiles, load_profile
-from ostrich.ledger import connect, exec_retry, utc_now
+from ostrich.config import TelescopeProfile, list_profiles, load_profile
+from ostrich.ledger import connect, exec_retry, update_scan, utc_now
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB = REPO_ROOT / "scan_state.db"
 DEFAULT_SCRATCH = Path("/newlust/adrianj/ostrich_scratch")
 DEFAULT_RESULTS = REPO_ROOT / "scan_results"
+
+
+def _resolve_wsclean_sif(prof: TelescopeProfile, override: Path | None) -> Path:
+    if override is not None:
+        return override.expanduser().resolve()
+    raw = str(prof.stage0.get("container") or "containers/wsclean.sif")
+    p = Path(os.path.expandvars(raw)).expanduser()
+    return p if p.is_absolute() else (REPO_ROOT / p)
 
 
 def _submit_chain(
@@ -26,8 +35,10 @@ def _submit_chain(
     db_path: Path,
     work_dir: Path,
     results_dir: Path,
+    wsclean_sif: Path,
     nodes_s12: int,
     backend: str,
+    run_askap_fix: bool,
     cleanup_scratch: bool,
     cleanup_daos: bool,
     dry_run: bool = False,
@@ -35,8 +46,6 @@ def _submit_chain(
     s0_sh = REPO_ROOT / "slurm/run_scan_stage0.sh"
     s12_sh = REPO_ROOT / "slurm/run_scan_stage12.sh"
     log_dir = results_dir / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    work_dir.mkdir(parents=True, exist_ok=True)
 
     env_str = (
         f"ALL,"
@@ -50,6 +59,8 @@ def _submit_chain(
         f"WORK_DIR={work_dir},"
         f"RESULTS_DIR={results_dir},"
         f"SCAN_DB={db_path},"
+        f"WSCLEAN_SIF={wsclean_sif},"
+        f"RUN_ASKAP_FIX={1 if run_askap_fix else 0},"
         f"CLEANUP_SCRATCH={1 if cleanup_scratch else 0},"
         f"CLEANUP_DAOS={1 if cleanup_daos else 0}"
     )
@@ -61,9 +72,21 @@ def _submit_chain(
         "--export", env_str,
         str(s0_sh),
     ]
+    cmd_s12_preview = [
+        "sbatch", "--parsable", f"--nodes={nodes_s12}",
+        "--dependency=afterok:<S0_JOB_ID>",
+        "--job-name", f"ostrich_s12_{rec.scan_key}",
+        "--output", str(log_dir / f"stage12_{rec.scan_key}.%j.out"),
+        "--export", env_str,
+        str(s12_sh),
+    ]
     if dry_run:
-        print("[DRYRUN]", " ".join(cmd_s0))
+        print("[DRYRUN] Stage 0  :", " ".join(cmd_s0))
+        print("[DRYRUN] Stage 1+2:", " ".join(cmd_s12_preview))
         return "DRY_S0", "DRY_S12"
+
+    log_dir.mkdir(parents=True, exist_ok=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
 
     jid_s0 = subprocess.check_output(cmd_s0, text=True).strip().split(";")[0]
     cmd_s12 = [
@@ -162,14 +185,21 @@ def cmd_scan(args: argparse.Namespace) -> None:
         return
 
     batch = pending[:slots]
+    backend = args.backend or prof.storage.get("default_backend", "raw-daos")
+    nodes = args.nodes or int(prof.hpc.get("stage12_nodes", 8))
+    wsclean_sif = _resolve_wsclean_sif(prof, args.wsclean_sif)
+    run_askap_fix = (
+        args.fix_askap
+        if args.fix_askap is not None
+        else ("askapsoft_rescale" in prof.stage0.get("pre_hooks", []))
+    )
+
     if args.dry_run:
         for r in batch:
-            print(f"[DRYRUN] Would download & scan {r.scan_key}: {r.filename}")
+            print(f"[DRYRUN] Would download & scan {r.scan_key}: {r.filename} ({nodes}N, {backend}, fix={run_askap_fix})")
         return
 
     adapter.authenticate(username=args.user or os.environ.get("CASDA_USER"))
-    backend = args.backend or prof.storage.get("default_backend", "raw-daos")
-    nodes = args.nodes or int(prof.hpc.get("stage12_nodes", 8))
 
     for r in batch:
         work_dir = args.scratch / r.telescope / r.obs_id / r.sub_id
@@ -189,8 +219,18 @@ def cmd_scan(args: argparse.Namespace) -> None:
         try:
             archive_path = adapter.stage_and_download(r, dest_dir=work_dir, verify_checksum=True)
             j0, j12 = _submit_chain(
-                r, prof.telescope, archive_path, args.db, work_dir, res_dir,
-                nodes, backend, not args.keep_scratch, not args.keep_daos,
+                rec=r,
+                profile_name=prof.telescope,
+                input_path=archive_path,
+                db_path=args.db,
+                work_dir=work_dir,
+                results_dir=res_dir,
+                wsclean_sif=wsclean_sif,
+                nodes_s12=nodes,
+                backend=backend,
+                run_askap_fix=run_askap_fix,
+                cleanup_scratch=not args.keep_scratch,
+                cleanup_daos=not args.keep_daos,
             )
             exec_retry(
                 args.db,
@@ -211,6 +251,86 @@ def cmd_scan(args: argparse.Namespace) -> None:
             print(f"[ERROR ] {r.scan_key}: {exc}")
 
 
+def cmd_scan_local(args: argparse.Namespace) -> None:
+    prof = load_profile(args.telescope)
+    ms_path = args.ms.expanduser().resolve()
+    if not ms_path.exists():
+        raise SystemExit(f"Input path does not exist: {ms_path}")
+
+    local_adapter = get_archive_adapter("local")
+    obs_id, sub_id = local_adapter.extract_keys(args.obs_id or "", ms_path.name)
+    if args.obs_id:
+        obs_id = re.sub(r"^SB", "", args.obs_id, flags=re.IGNORECASE)
+    if args.sub_id is not None:
+        sub_id = f"beam{int(args.sub_id):02d}" if args.sub_id.isdigit() else args.sub_id
+
+    scan_key = f"SB{obs_id}_{sub_id}" if obs_id.isdigit() else f"{obs_id}_{sub_id}"
+    rec = ObservationRecord(
+        scan_key=scan_key,
+        obs_id=obs_id,
+        sub_id=sub_id,
+        telescope=prof.telescope,
+        project="LOCAL",
+        filename=ms_path.name,
+        access_url=str(ms_path),
+    )
+
+    work_dir = args.scratch / prof.telescope / obs_id / sub_id
+    res_dir = args.results / prof.telescope / obs_id / sub_id
+    backend = args.backend or prof.storage.get("default_backend", "raw-daos")
+    nodes = args.nodes or int(prof.hpc.get("stage12_nodes", 8))
+    wsclean_sif = _resolve_wsclean_sif(prof, args.wsclean_sif)
+
+    j0, j12 = _submit_chain(
+        rec=rec,
+        profile_name=prof.telescope,
+        input_path=ms_path,
+        db_path=args.db,
+        work_dir=work_dir,
+        results_dir=res_dir,
+        wsclean_sif=wsclean_sif,
+        nodes_s12=nodes,
+        backend=backend,
+        run_askap_fix=bool(args.fix_askap),
+        cleanup_scratch=not args.keep_scratch,
+        cleanup_daos=not args.keep_daos,
+        dry_run=args.dry_run,
+    )
+    if args.dry_run:
+        return
+
+    now = utc_now()
+    exec_retry(
+        args.db,
+        lambda c: c.execute(
+            """
+            INSERT INTO scans (scan_key, telescope, obs_id, sub_id, project, filename, access_url, status, s0_job_id, s12_job_id, ms_path, results_dir, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'LOCAL', ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(scan_key) DO UPDATE SET
+                status='QUEUED', s0_job_id=excluded.s0_job_id, s12_job_id=excluded.s12_job_id,
+                ms_path=excluded.ms_path, results_dir=excluded.results_dir, error_msg=NULL, updated_at=excluded.updated_at
+            """,
+            (scan_key, prof.telescope, obs_id, sub_id, ms_path.name, str(ms_path), j0, j12, str(ms_path), str(res_dir), now, now),
+        ),
+    )
+    print(f"[SUBMIT] {scan_key} (local) -> S0={j0} (1N) -> S12={j12} ({nodes}N, {backend})")
+
+
+def cmd_update_state(args: argparse.Namespace) -> None:
+    update_scan(
+        db_path=args.db,
+        scan_key=args.scan_key,
+        status=args.status,
+        ms_path=args.ms_path,
+        n_time=args.n_time,
+        s1_wall_s=args.s1_wall,
+        s2_wall_s=args.s2_wall,
+        e2e_wall_s=args.e2e_wall,
+        candidates_csv=args.candidates_csv,
+        error_msg=args.error,
+    )
+
+
 def cmd_status(args: argparse.Namespace) -> None:
     if not args.db.exists():
         print(f"No scan ledger found at {args.db}")
@@ -221,14 +341,22 @@ def cmd_status(args: argparse.Namespace) -> None:
     if not rows:
         print("Scan ledger is empty.")
         return
-    print(f"\n{'Scan Key':<16} | {'Tel':<7} | {'Status':<15} | {'Cands':>5} | {'MaxChi2':>7} | {'E2E(s)':>6} | Top Candidate")
-    print("-" * 96)
+    print(
+        f"\n{'Scan Key':<16} | {'Tel':<7} | {'Status':<15} | {'S0 Job':>8} | {'S12 Job':>8} | "
+        f"{'Nt':>5} | {'Cands':>5} | {'MaxChi2':>7} | {'E2E(s)':>6} | Top Candidate"
+    )
+    print("-" * 124)
     for r in rows:
+        nt = str(r["n_time"]) if r["n_time"] is not None else "-"
         nc = str(r["n_candidates"]) if r["n_candidates"] is not None else "-"
         mc = f"{r['max_chi2']:.2f}" if r["max_chi2"] is not None else "-"
         e2e = f"{r['e2e_wall_s']:.0f}" if r["e2e_wall_s"] is not None else "-"
         top = r["top_coord"] or (r["error_msg"][:26] if r["error_msg"] else "-")
-        print(f"{r['scan_key']:<16} | {r['telescope']:<7} | {r['status']:<15} | {nc:>5} | {mc:>7} | {e2e:>6} | {top}")
+        print(
+            f"{r['scan_key']:<16} | {r['telescope']:<7} | {r['status']:<15} | "
+            f"{(r['s0_job_id'] or '-'):>8} | {(r['s12_job_id'] or '-'):>8} | "
+            f"{nt:>5} | {nc:>5} | {mc:>7} | {e2e:>6} | {top}"
+        )
 
 
 def cmd_stage1(args: argparse.Namespace) -> None:
@@ -260,19 +388,21 @@ def main() -> None:
     ):
         p = sub.add_parser(name, help=help_txt)
         p.add_argument("--telescope", default="askap", help="Telescope profile name (default: askap)")
-        p.add_argument("--obs-id", nargs="+", help="Observation IDs / SBIDs")
+        p.add_argument("--obs-id", "--sbid", dest="obs_id", nargs="+", help="Observation IDs / SBIDs")
         p.add_argument("--project", help="Project / survey collection filter")
         p.add_argument("--since", help="Minimum release date YYYY-MM-DD")
         p.add_argument("--coord", nargs=2, type=float, metavar=("RA_DEG", "DEC_DEG"))
         p.add_argument("--radius-deg", type=float, default=2.0)
-        p.add_argument("--sub-id", nargs="+", help="Beam / sub-unit IDs")
+        p.add_argument("--sub-id", "--beams", dest="sub_id", nargs="+", help="Beam / sub-unit IDs")
         p.add_argument("--filename-like", default=None)
         p.add_argument("--include-unreleased", action="store_true")
         p.add_argument("--limit", type=int, default=200)
         if name == "scan":
-            p.add_argument("--user", default=None, help="Archive username (or set CASDA_USER)")
+            p.add_argument("--user", "--opal-user", dest="user", default=None, help="Archive username (or set CASDA_USER)")
             p.add_argument("--backend", default=None, help="Override storage backend (raw-daos, zarr-daos, zarr-s3, zarr-posix)")
             p.add_argument("--nodes", type=int, default=None, help="Override Stage 1+2 Slurm node count")
+            p.add_argument("--wsclean-sif", type=Path, default=None, help="Override WSClean Singularity image path")
+            p.add_argument("--fix-askap", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable askapsoft_rescale + fix_dir")
             p.add_argument("--scratch", type=Path, default=DEFAULT_SCRATCH)
             p.add_argument("--results", type=Path, default=DEFAULT_RESULTS)
             p.add_argument("--max-inflight", type=int, default=3)
@@ -282,6 +412,34 @@ def main() -> None:
             p.add_argument("--force", action="store_true")
             p.add_argument("--dry-run", action="store_true")
         p.set_defaults(func=fn)
+
+    p_loc = sub.add_parser("scan-local", help="Submit an existing local .ms or .ms.tar through Stage 0 -> Stage 1+2")
+    p_loc.add_argument("--ms", type=Path, required=True, help="Path to local .ms directory or .ms.tar archive")
+    p_loc.add_argument("--telescope", default="askap", help="Telescope profile name (default: askap)")
+    p_loc.add_argument("--obs-id", "--sbid", dest="obs_id", default=None, help="Override observation ID / SBID")
+    p_loc.add_argument("--sub-id", "--beam", dest="sub_id", default=None, help="Override beam / sub-unit ID")
+    p_loc.add_argument("--backend", default=None, help="Override storage backend (default: profile setting)")
+    p_loc.add_argument("--nodes", type=int, default=None, help="Override Stage 1+2 Slurm node count")
+    p_loc.add_argument("--wsclean-sif", type=Path, default=None, help="Override WSClean Singularity image path")
+    p_loc.add_argument("--fix-askap", action="store_true", help="Run askapsoft_rescale + fix_dir before WSClean")
+    p_loc.add_argument("--scratch", type=Path, default=DEFAULT_SCRATCH)
+    p_loc.add_argument("--results", type=Path, default=DEFAULT_RESULTS)
+    p_loc.add_argument("--keep-scratch", action="store_true", help="Retain temporary Stage 0 scratch outputs")
+    p_loc.add_argument("--keep-daos", action="store_true", help="Retain DAOS container after Stage 2")
+    p_loc.add_argument("--dry-run", action="store_true", help="Print sbatch commands without submitting")
+    p_loc.set_defaults(func=cmd_scan_local)
+
+    p_upd = sub.add_parser("update-state", help="Internal: update SQLite scan ledger from Slurm jobs")
+    p_upd.add_argument("--scan-key", required=True)
+    p_upd.add_argument("--status", required=True)
+    p_upd.add_argument("--ms-path", default=None)
+    p_upd.add_argument("--n-time", type=int, default=None)
+    p_upd.add_argument("--s1-wall", type=float, default=None)
+    p_upd.add_argument("--s2-wall", type=float, default=None)
+    p_upd.add_argument("--e2e-wall", type=float, default=None)
+    p_upd.add_argument("--candidates-csv", type=Path, default=None)
+    p_upd.add_argument("--error", default=None)
+    p_upd.set_defaults(func=cmd_update_state)
 
     p_st = sub.add_parser("status", help="Inspect SQLite scan ledger")
     p_st.add_argument("--limit", type=int, default=50)
