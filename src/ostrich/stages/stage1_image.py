@@ -458,7 +458,7 @@ def main() -> None:
     elif args.backend == "raw-daos":
         if not args.cont:
             raise ValueError("--cont is required for --backend raw-daos")
-        from daos_raw_backend import DAOSRawCube
+        from ostrich.storage.daos_raw_backend import DAOSRawCube
         raw_bands = [
             DAOSRawCube(
                 pool=args.pool,

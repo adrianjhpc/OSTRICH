@@ -1,4 +1,4 @@
-"""POSIX filesystem 4D CubeStore (Lustre / GPFS / local NVMe) with optional Zarr."""
+"""POSIX filesystem 4D CubeStore (Lustre / GPFS / local NVMe) supporting Zarr v2 & v3."""
 from __future__ import annotations
 
 import json
@@ -11,6 +11,41 @@ from typing import Literal
 import numpy as np
 
 from .base import CubeSpec, CubeStore
+
+
+def _open_zarr_array(zpath: Path, mode: str, spec: CubeSpec | None = None):
+    import zarr
+
+    if hasattr(zarr, "DirectoryStore"):
+        # Zarr v2
+        store = zarr.DirectoryStore(str(zpath))
+        if mode == "w":
+            assert spec is not None
+            return zarr.open_array(
+                store=store,
+                mode="w",
+                shape=spec.shape,
+                chunks=spec.chunk_shape,
+                dtype=spec.dtype,
+                compressor=None,
+            )
+        return zarr.open_array(store=store, mode=mode)
+
+    # Zarr v3
+    from zarr.storage import LocalStore
+
+    store = LocalStore(str(zpath))
+    if mode == "w":
+        assert spec is not None
+        return zarr.open_array(
+            store=store,
+            mode="w",
+            shape=spec.shape,
+            chunks=spec.chunk_shape,
+            dtype=spec.dtype,
+            compressors=None,
+        )
+    return zarr.open_array(store=store, mode=mode)
 
 
 class ZarrPosixStore(CubeStore):
@@ -30,17 +65,7 @@ class ZarrPosixStore(CubeStore):
         self.root.mkdir(parents=True, exist_ok=True)
         self._meta_file.write_text(json.dumps(asdict(spec), indent=2))
         try:
-            import zarr
-
-            store = zarr.DirectoryStore(str(self.root / "cube.zarr"))
-            self._arr = zarr.open_array(
-                store=store,
-                mode="w",
-                shape=spec.shape,
-                chunks=spec.chunk_shape,
-                dtype=spec.dtype,
-                compressor=None,
-            )
+            self._arr = _open_zarr_array(self.root / "cube.zarr", mode="w", spec=spec)
         except ImportError:
             mm_path = self.root / "cube.npy"
             mm = np.lib.format.open_memmap(mm_path, mode="w+", dtype=spec.dtype, shape=spec.shape)
@@ -55,9 +80,7 @@ class ZarrPosixStore(CubeStore):
             self._spec = CubeSpec(**raw)
         zpath = self.root / "cube.zarr"
         if zpath.exists():
-            import zarr
-
-            self._arr = zarr.open_array(zarr.DirectoryStore(str(zpath)), mode=mode)
+            self._arr = _open_zarr_array(zpath, mode=mode)
         else:
             mm_mode = "r" if mode == "r" else "r+"
             self._arr = np.load(self.root / "cube.npy", mmap_mode=mm_mode)
@@ -102,13 +125,13 @@ class ZarrPosixStore(CubeStore):
         x_slice: slice,
         t_slice: slice | None = None,
         freq_slice: slice | None = None,
-    ) -> np.ndarray:
+  
         if self._arr is None:
-            self.open(mode="r")
+            self
         ts = t_slice if t_slice is not None else slice(None)
-        fs = freq_slice if freq_slice is not None else slice(None)
+        fs = freq_slice if f
         t0 = time.perf_counter()
-        out = np.asarray(self._arr[ts, fs, y_slice, x_slice])
-        self._stats.read_time_s += time.perf_counter() - t0
-        self._stats.bytes_read += int(out.nbytes)
-        return out
+ 
+
+        sel
+        retur

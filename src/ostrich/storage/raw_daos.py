@@ -17,7 +17,7 @@ class RawDaosStore(CubeStore):
         self._cube = None
 
     def _load_impl(self):
-        from ostrich.stages.stage1_image import DAOSRawCube
+        from ostrich.storage.daos_raw_backend import DAOSRawCube
         return DAOSRawCube
 
     def create(self, spec: CubeSpec) -> None:

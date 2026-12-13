@@ -39,7 +39,7 @@ except ImportError:  # optional external zarr-DAOS backend
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
-from daos_raw_backend import DAOSRawCube  # noqa: E402
+from ostrich.storage.daos_raw_backend import DAOSRawCube  # noqa: E402
 
 VASTER_SRC = "/lustre/home/nx01/nx01/adrianj/vast-fastdetection/src"
 if VASTER_SRC not in sys.path:
