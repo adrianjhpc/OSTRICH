@@ -21,11 +21,17 @@ VIZIER_MIRRORS = (
     "vizier.idia.ac.za",
 )
 
-RADIO_CATALOGS: list[tuple[str, str, tuple[str, ...]]] = [
-    ("RACS-low", "J/other/PASA/38.58/galcut", ("Ftot", "Fpeak", "Stot")),
-    ("RACS-mid", "J/other/PASA/41.3", ("Ftot", "Fpeak", "Stot")),
-    ("NVSS", "VIII/65/nvss", ("S1.4",)),
-    ("SUMSS", "VIII/81B/sumss212", ("St", "Sp")),
+SIMBAD_TAP_MIRRORS = (
+    ("simbad.cds.unistra.fr", "https://simbad.cds.unistra.fr/simbad/sim-tap/sync"),
+    ("simbad.harvard.edu", "https://simbad.harvard.edu/simbad/sim-tap/sync"),
+)
+
+# (label, VizieR catalog ID, primary filter flux col, candidate flux cols in mJy)
+RADIO_CATALOGS: list[tuple[str, str, str, tuple[str, ...]]] = [
+    ("RACS-low", "J/other/PASA/38.58/galcut", "Ftot", ("Ftot", "Fpeak", "Stot")),
+    ("RACS-mid", "J/other/PASA/41.3", "Ftot", ("Ftot", "Fpeak", "Stot")),
+    ("NVSS", "VIII/65/nvss", "S1.4", ("S1.4",)),
+    ("SUMSS", "VIII/81B/sumss212", "St", ("St", "Sp")),
 ]
 
 ESA_GAIA_TAP_URL = "https://gea.esac.esa.int/tap-server/tap/sync"
@@ -53,20 +59,19 @@ def _parse_float(val: Any) -> float | None:
         return None
 
 
-def _pick_vizier(timeout_s: int = 20):
+def _pick_vizier_mirror(timeout_s: int = 20) -> str:
     from astroquery.vizier import Vizier
 
     last_err: Exception | None = None
     for mirror in VIZIER_MIRRORS:
         try:
-            v = Vizier(columns=["*", "+_r"], row_limit=50, timeout=timeout_s, vizier_server=mirror)
-            # Lightweight probe using NVSS on a single test coordinate
+            v = Vizier(columns=["*", "+_r"], row_limit=10, timeout=timeout_s, vizier_server=mirror)
             v.query_region(
                 SkyCoord(ra=0.0 * u.deg, dec=0.0 * u.deg),
                 radius=1 * u.arcsec,
                 catalog="VIII/65/nvss",
             )
-            return v, mirror
+            return mirror
         except Exception as exc:
             last_err = exc
     raise RuntimeError(f"All VizieR mirrors unreachable: {last_err}")
@@ -89,19 +94,23 @@ def _extract_coord(row: Any, colnames: list[str]) -> SkyCoord | None:
 def _query_radio_vizier(
     coords: SkyCoord,
     match_radius_arcsec: float = 15.0,
-    bright_radius_arcmin: float = 5.0,
+    bright_radius_arcmin: float = 15.0,
     bright_flux_mjy: float = 100.0,
+    timeout_s: int = 25,
 ) -> tuple[dict[int, str], dict[int, str], str]:
+    from astroquery.vizier import Vizier
+
     n = len(coords)
     radio_hits: dict[int, tuple[float, str]] = {}
     bright_hits: dict[int, tuple[float, str]] = {}
 
-    v, mirror = _pick_vizier()
+    mirror = _pick_vizier_mirror(timeout_s=timeout_s)
+    v_match = Vizier(columns=["*", "+_r"], row_limit=200, timeout=timeout_s, vizier_server=mirror)
 
-    # 1. Direct counterpart check (15" cone) across RACS-low, RACS-mid, NVSS, SUMSS
-    for label, cat_id, flux_cols in RADIO_CATALOGS:
+    # 1. Direct counterpart check (default 15" cone)
+    for label, cat_id, _filt_col, flux_cols in RADIO_CATALOGS:
         try:
-            tables = v.query_region(coords, radius=match_radius_arcsec * u.arcsec, catalog=cat_id)
+            tables = v_match.query_region(coords, radius=match_radius_arcsec * u.arcsec, catalog=cat_id)
         except Exception:
             continue
         if not tables:
@@ -118,16 +127,26 @@ def _query_radio_vizier(
             sep = float(coords[q_idx].separation(rc).arcsec)
             if sep > match_radius_arcsec:
                 continue
-            flux = next((_parse_float(row[fc]) for fc in flux_cols if fc in cols and _parse_float(row[fc]) is not None), None)
+            flux = next(
+                (_parse_float(row[fc]) for fc in flux_cols if fc in cols and _parse_float(row[fc]) is not None),
+                None,
+            )
             flux_str = f" {flux:.1f}mJy" if flux is not None else ""
             desc = f"{label} ({sep:.1f}\"{flux_str})"
             if q_idx not in radio_hits or sep < radio_hits[q_idx][0]:
                 radio_hits[q_idx] = (sep, desc)
 
-    # 2. Nearby bright continuum source check (5' cone, >100 mJy) for sidelobe attribution
-    for label, cat_id, flux_cols in RADIO_CATALOGS[:3]:
+    # 2. Server-side flux-filtered bright-source sidelobe check (default 15' cone, >=100 mJy)
+    for label, cat_id, filt_col, flux_cols in RADIO_CATALOGS:
         try:
-            tables = v.query_region(coords, radius=bright_radius_arcmin * u.arcmin, catalog=cat_id)
+            v_bright = Vizier(
+                columns=["*", "+_r"],
+                column_filters={filt_col: f">={bright_flux_mjy:g}"},
+                row_limit=500,
+                timeout=timeout_s,
+                vizier_server=mirror,
+            )
+            tables = v_bright.query_region(coords, radius=bright_radius_arcmin * u.arcmin, catalog=cat_id)
         except Exception:
             continue
         if not tables:
@@ -138,7 +157,10 @@ def _query_radio_vizier(
             q_idx = int(row["_q"]) - 1 if "_q" in cols else 0
             if not (0 <= q_idx < n):
                 continue
-            flux = next((_parse_float(row[fc]) for fc in flux_cols if fc in cols and _parse_float(row[fc]) is not None), None)
+            flux = next(
+                (_parse_float(row[fc]) for fc in flux_cols if fc in cols and _parse_float(row[fc]) is not None),
+                None,
+            )
             if flux is None or flux < bright_flux_mjy:
                 continue
             rc = _extract_coord(row, cols)
@@ -198,36 +220,65 @@ def _query_gaia_dr3(coords: SkyCoord, radius_arcsec: float = 5.0, timeout_s: int
     return hits
 
 
-def _query_simbad(coords: SkyCoord, radius_arcsec: float = 15.0, timeout_s: int = 15) -> dict[int, str]:
-    from astroquery.simbad import Simbad
+def _query_simbad(
+    coords: SkyCoord,
+    radius_arcsec: float = 15.0,
+    timeout_s: int = 20,
+) -> tuple[dict[int, str], str]:
+    import requests
 
-    sb = Simbad()
-    sb.TIMEOUT = timeout_s
-    try:
-        sb.add_votable_fields("otype")
-    except Exception:
-        pass
+    r_deg = radius_arcsec / 3600.0
+    clauses = [
+        f"1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {c.ra.deg:.6f}, {c.dec.deg:.6f}, {r_deg:.6f}))"
+        for c in coords
+    ]
+    adql = (
+        "SELECT main_id, otype, ra, dec FROM basic "
+        "WHERE ra IS NOT NULL AND dec IS NOT NULL AND (" + " OR ".join(clauses) + ")"
+    )
 
-    hits: dict[int, str] = {}
-    for i, c in enumerate(coords):
+    last_err: Exception | None = None
+    rows: list[dict[str, str]] | None = None
+    used_mirror = ""
+    for mirror_name, url in SIMBAD_TAP_MIRRORS:
         try:
-            tbl = sb.query_region(c, radius=radius_arcsec * u.arcsec)
-        except Exception:
-            # Bail fast on first connection failure so we don't stall on all 15 rows
-            if i == 0:
-                raise
+            resp = requests.post(
+                url,
+                data={"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "csv", "QUERY": adql},
+                timeout=timeout_s,
+            )
+            resp.raise_for_status()
+            rows = [{k.lower(): v for k, v in r.items()} for r in csv.DictReader(io.StringIO(resp.text))]
+            used_mirror = mirror_name
             break
-        if tbl is None or len(tbl) == 0:
-            continue
-        cols = list(tbl.colnames)
-        id_col = next((k for k in ("main_id", "MAIN_ID") if k in cols), cols[0])
-        ot_col = next((k for k in ("otype", "OTYPE") if k in cols), None)
-        row = tbl[0]
-        rc = _extract_coord(row, cols)
-        sep_s = f" {c.separation(rc).arcsec:.1f}\"" if rc is not None else ""
-        otype_s = f" [{row[ot_col]}]" if ot_col and row[ot_col] else ""
-        hits[i] = f"{str(row[id_col]).strip()}{otype_s}{sep_s}"
-    return hits
+        except Exception as exc:
+            last_err = exc
+
+    if rows is None:
+        raise RuntimeError(f"All SIMBAD TAP mirrors unreachable: {last_err}")
+    if not rows:
+        return {}, used_mirror
+
+    valid_rows = [r for r in rows if _parse_float(r.get("ra")) is not None and _parse_float(r.get("dec")) is not None]
+    if not valid_rows:
+        return {}, used_mirror
+
+    s_coords = SkyCoord(
+        ra=[float(r["ra"]) for r in valid_rows] * u.deg,
+        dec=[float(r["dec"]) for r in valid_rows] * u.deg,
+        frame="icrs",
+    )
+    idx, sep2d, _ = coords.match_to_catalog_sky(s_coords)
+    hits: dict[int, str] = {}
+    for i, (si, sep) in enumerate(zip(idx, sep2d)):
+        sep_as = float(sep.arcsec)
+        if sep_as <= radius_arcsec:
+            r = valid_rows[int(si)]
+            main_id = (r.get("main_id") or "").strip()
+            otype = (r.get("otype") or "").strip()
+            otype_s = f" [{otype}]" if otype else ""
+            hits[i] = f"{main_id}{otype_s} ({sep_as:.1f}\")"
+    return hits, used_mirror
 
 
 def _classify_row(
@@ -260,13 +311,14 @@ def vet_results_dir(
     cluster_radius_arcmin: float = 8.0,
     radio_radius_arcsec: float = 15.0,
     opt_radius_arcsec: float = 5.0,
+    bright_radius_arcmin: float = 15.0,
+    bright_flux_mjy: float = 100.0,
 ) -> VetResult:
     results_dir = results_dir.resolve()
     cand_csv = results_dir / "candidates.csv"
     if not cand_csv.exists():
         raise FileNotFoundError(f"candidates.csv not found in {results_dir}")
 
-    # Infer telescope & scan_key from scan_results/<tel>/<obs>/<sub_id> if not provided
     parts = results_dir.parts
     if telescope is None:
         telescope = parts[-3] if len(parts) >= 3 and parts[-3] in ("askap", "meerkat", "vla", "lofar") else "askap"
@@ -293,8 +345,6 @@ def vet_results_dir(
         dec=[float(r["dec_deg"]) for r in rows] * u.deg,
         frame="icrs",
     )
-
-    # Pairwise angular separation matrix for cluster/spoke detection
     sep_mat_arcmin = coords[:, None].separation(coords[None, :]).arcmin
 
     radio_matches: dict[int, str] = {}
@@ -307,7 +357,10 @@ def vet_results_dir(
         _ensure_ca_bundle()
         try:
             radio_matches, bright_nearby, mirror = _query_radio_vizier(
-                coords, match_radius_arcsec=radio_radius_arcsec
+                coords,
+                match_radius_arcsec=radio_radius_arcsec,
+                bright_radius_arcmin=bright_radius_arcmin,
+                bright_flux_mjy=bright_flux_mjy,
             )
             status_parts.append(f"VizieR({mirror})")
         except Exception as exc:
@@ -318,8 +371,8 @@ def vet_results_dir(
         except Exception as exc:
             status_parts.append(f"GaiaDR3(ERR:{type(exc).__name__})")
         try:
-            simbad_matches = _query_simbad(coords, radius_arcsec=radio_radius_arcsec)
-            status_parts.append("SIMBAD(OK)")
+            simbad_matches, sb_mirror = _query_simbad(coords, radius_arcsec=radio_radius_arcsec)
+            status_parts.append(f"SIMBAD({sb_mirror})")
         except Exception as exc:
             status_parts.append(f"SIMBAD(ERR:{type(exc).__name__})")
         online_status = ", ".join(status_parts)
@@ -385,7 +438,6 @@ def vet_results_dir(
     for vr in vetted_rows:
         verdict_counts[vr["verdict"]] = verdict_counts.get(vr["verdict"], 0) + 1
 
-    # Pick highest-priority verdict for ledger display
     priority = (
         "TRANSIENT_ALERT",
         "STELLAR_OR_KNOWN",
@@ -408,7 +460,9 @@ def vet_results_dir(
         "| ---: | :--- | ---: | ---: | ---: | ---: | :--- | :--- | :--- |",
     ]
     for vr in vetted_rows:
-        matches = " ; ".join(m for m in (vr["radio_match"], vr["gaia_match"], vr["simbad_match"], vr["bright_nearby"]) if m) or "-"
+        matches = " ; ".join(
+            m for m in (vr["radio_match"], vr["gaia_match"], vr["simbad_match"], vr["bright_nearby"]) if m
+        ) or "-"
         md_lines.append(
             f"| {vr['rank']} | `{vr['coord_icrs']}` | {float(vr['chi2']):.2f} | {vr['bands_hit']} | "
             f"{vr['edge_dist_px']} | {vr['cluster_n']} | **{vr['verdict']}** | {matches} | {vr['flags'] or '-'} |"

@@ -155,5 +155,19 @@ class TestOstrichSmoke(unittest.TestCase):
             self.assertIn("NOISE_FLOOR", md)
 
 
+    def test_profile_env_exports(self) -> None:
+        for tel in ("askap", "meerkat", "vla", "lofar"):
+            res = subprocess.run(
+                [sys.executable, "-m", "ostrich.cli", "profile", "env", tel],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            self.assertIn(f"PROF_TELESCOPE={tel}", res.stdout)
+            self.assertIn("PROF_WSCLEAN_ARGS=(", res.stdout)
+            # Validate shell syntax of emitted exports directly with bash -n
+            subprocess.run(["bash", "-n"], input=res.stdout, check=True, text=True)
+            if tel == "lofar":
+                self.assertIn("-multiscale", res.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

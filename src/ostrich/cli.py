@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ostrich import __version__
 from ostrich.archives import ObservationRecord, get_archive_adapter
-from ostrich.config import TelescopeProfile, list_profiles, load_profile
+from ostrich.config import TelescopeProfile, list_profiles, load_profile, profile_shell_exports
 from ostrich.ledger import connect, exec_retry, update_scan, update_vet_stats, utc_now
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -104,6 +104,8 @@ def _submit_chain(
 def cmd_profile(args: argparse.Namespace) -> None:
     if args.action == "list":
         print("Available telescope profiles:", ", ".join(list_profiles()))
+    elif args.action == "env":
+        print(profile_shell_exports(load_profile(args.name)))
     else:
         prof = load_profile(args.name)
         print(json.dumps(prof.__dict__, indent=2))
@@ -389,6 +391,8 @@ def cmd_vet(args: argparse.Namespace) -> None:
             edge_warn_px=args.edge_warn_px,
             radio_radius_arcsec=args.radio_radius,
             opt_radius_arcsec=args.opt_radius,
+            bright_radius_arcmin=args.bright_radius,
+            bright_flux_mjy=args.bright_flux,
         )
         if args.db.exists():
             update_vet_stats(args.db, res.scan_key, res.n_alerts, res.top_verdict)
@@ -417,7 +421,7 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_prof = sub.add_parser("profile", help="List or inspect telescope YAML profiles")
-    p_prof.add_argument("action", choices=["list", "show"])
+    p_prof.add_argument("action", choices=["list", "show", "env"])
     p_prof.add_argument("name", nargs="?", default="askap")
     p_prof.set_defaults(func=cmd_profile)
 
@@ -490,6 +494,8 @@ def main() -> None:
     p_vet.add_argument("--edge-warn-px", type=int, default=384, help="Border margin in pixels for EDGE_ZONE flag")
     p_vet.add_argument("--radio-radius", type=float, default=15.0, help="Radio catalog match radius in arcsec")
     p_vet.add_argument("--opt-radius", type=float, default=5.0, help="Gaia DR3 match radius in arcsec")
+    p_vet.add_argument("--bright-radius", type=float, default=15.0, help="Bright radio sidelobe search radius in arcmin")
+    p_vet.add_argument("--bright-flux", type=float, default=100.0, help="Bright radio sidelobe flux floor in mJy")
     p_vet.set_defaults(func=cmd_vet)
 
     p_st = sub.add_parser("status", help="Inspect SQLite scan ledger")
