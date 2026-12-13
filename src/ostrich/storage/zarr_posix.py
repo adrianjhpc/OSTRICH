@@ -1,6 +1,7 @@
 """POSIX filesystem 4D CubeStore (Lustre / GPFS / local NVMe) supporting Zarr v2 & v3."""
 from __future__ import annotations
 
+import inspect
 import json
 import shutil
 import time
@@ -37,14 +38,34 @@ def _open_zarr_array(zpath: Path, mode: str, spec: CubeSpec | None = None):
     store = LocalStore(str(zpath))
     if mode == "w":
         assert spec is not None
-        return zarr.open_array(
-            store=store,
-            mode="w",
-            shape=spec.shape,
-            chunks=spec.chunk_shape,
-            dtype=spec.dtype,
-            compressors=None,
-        )
+        if hasattr(zarr, "create_array"):
+            params = inspect.signature(zarr.create_array).parameters
+            kwargs = {
+                "store": store,
+                "shape": spec.shape,
+                "chunks": spec.chunk_shape,
+                "dtype": spec.dtype,
+            }
+            if "compressors" in params:
+                kwargs["compressors"] = None
+            elif "compressor" in params:
+                kwargs["compressor"] = None
+            if "overwrite" in params:
+                kwargs["overwrite"] = True
+            return zarr.create_array(**kwargs)
+
+        params = inspect.signature(zarr.open_array).parameters
+        kwargs = {
+            "store": store,
+            "mode": "w",
+            "shape": spec.shape,
+            "chunks": spec.chunk_shape,
+            "dtype": spec.dtype,
+        }
+        if "compressor" in params:
+            kwargs["compressor"] = None
+        return zarr.open_array(**kwargs)
+
     return zarr.open_array(store=store, mode=mode)
 
 
@@ -125,13 +146,13 @@ class ZarrPosixStore(CubeStore):
         x_slice: slice,
         t_slice: slice | None = None,
         freq_slice: slice | None = None,
-  
+    ) -> np.ndarray:
         if self._arr is None:
-            self
+            self.open(mode="r")
         ts = t_slice if t_slice is not None else slice(None)
-        fs = freq_slice if f
+        fs = freq_slice if freq_slice is not None else slice(None)
         t0 = time.perf_counter()
- 
-
-        sel
-        retur
+        out = np.asarray(self._arr[ts, fs, y_slice, x_slice])
+        self._stats.read_time_s += time.perf_counter() - t0
+        self._stats.bytes_read += int(out.nbytes)
+        return out

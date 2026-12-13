@@ -1,8 +1,25 @@
+from __future__ import annotations
 import ctypes
 import os
 import queue
 import numpy as np
-from zarr_daos.libdaos_store import DAOSArrayStore, _CTX, ffi
+def _ensure_external_zarr_daos() -> None:
+    import os, sys
+    from pathlib import Path
+    for var in ("OSTRICH_ZARR_DAOS_PATH", "OSPREY_ZARR_DAOS_PATH"):
+        ext = os.environ.get(var)
+        if ext and Path(ext).exists() and ext not in sys.path:
+            sys.path.insert(0, ext)
+
+_ZARR_DAOS_IMPORT_ERR = None
+try:
+    _ensure_external_zarr_daos()
+    from zarr_daos.libdaos_store import DAOSArrayStore, _CTX, ffi
+except ImportError as _exc:
+    DAOSArrayStore = None
+    _CTX = None
+    ffi = None
+    _ZARR_DAOS_IMPORT_ERR = _exc
 
 
 class DAOSRawCube:
@@ -16,6 +33,11 @@ class DAOSRawCube:
         read_only: bool = False,
         tile_shape: tuple[int, int, int] = (40, 256, 256),
     ):
+        if DAOSArrayStore is None:
+            raise ImportError(
+                'DAOSRawCube requires libdaos bindings from zarr-DAOS. '
+                'Install zarr-DAOS or set OSTRICH_ZARR_DAOS_PATH=/path/to/zarr-DAOS.'
+            ) from _ZARR_DAOS_IMPORT_ERR
         self._store = DAOSArrayStore(pool=pool, cont=cont, prefix=prefix, read_only=read_only)
         if hasattr(self._store, "_ensure_open_sync"):
             self._store._ensure_open_sync()
