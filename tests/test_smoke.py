@@ -131,5 +131,29 @@ class TestOstrichSmoke(unittest.TestCase):
             self.assertIn("9.42", st.stdout)
 
 
+    def test_vet_offline_triage(self) -> None:
+        from ostrich.vet import vet_results_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rdir = Path(tmp) / "askap" / "75059" / "beam99"
+            rdir.mkdir(parents=True)
+            (rdir / "candidates.csv").write_text(
+                "rank,subband,bands_hit,y,x,ra_deg,dec_deg,coord_icrs,chi2,peak_flux_mjy,peak_t_idx\n"
+                "1,0,4,1792,1792,322.000,-4.500,21h28m00s -04d30m00s,6.20,25.0,500\n"
+                "2,0,2,200,3350,322.410,-5.500,21h29m38s -05d30m00s,4.10,18.0,200\n"
+                "3,1,1,1500,1500,322.100,-4.700,21h28m24s -04d42m00s,2.10,11.0,100\n"
+            )
+            res = vet_results_dir(rdir, telescope="askap", online=False)
+            self.assertEqual(res.total_candidates, 3)
+            self.assertEqual(res.n_alerts, 1)
+            self.assertEqual(res.top_verdict, "TRANSIENT_ALERT")
+            self.assertTrue(res.vetted_csv.exists())
+            self.assertTrue(res.summary_md.exists())
+            md = res.summary_md.read_text()
+            self.assertIn("TRANSIENT_ALERT", md)
+            self.assertIn("ARTIFACT_EDGE", md)
+            self.assertIn("NOISE_FLOOR", md)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

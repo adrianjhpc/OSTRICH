@@ -47,6 +47,11 @@ def connect(db_path: Path) -> sqlite3.Connection:
         )
         """
     )
+    cols_existing = {r[1] for r in conn.execute("PRAGMA table_info(scans)").fetchall()}
+    if "n_alerts" not in cols_existing:
+        conn.execute("ALTER TABLE scans ADD COLUMN n_alerts INTEGER")
+    if "top_verdict" not in cols_existing:
+        conn.execute("ALTER TABLE scans ADD COLUMN top_verdict TEXT")
     conn.commit()
     return conn
 
@@ -102,3 +107,13 @@ def update_scan(
     cols = ", ".join(f"{k}=?" for k in fields)
     vals = list(fields.values()) + [scan_key]
     exec_retry(db_path, lambda c: c.execute(f"UPDATE scans SET {cols} WHERE scan_key=?", vals))
+
+
+def update_vet_stats(db_path: Path, scan_key: str, n_alerts: int, top_verdict: str) -> None:
+    exec_retry(
+        db_path,
+        lambda c: c.execute(
+            "UPDATE scans SET n_alerts=?, top_verdict=?, updated_at=? WHERE scan_key=?",
+            (int(n_alerts), str(top_verdict), utc_now(), scan_key),
+        ),
+    )

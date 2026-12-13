@@ -12,7 +12,7 @@ from pathlib import Path
 from ostrich import __version__
 from ostrich.archives import ObservationRecord, get_archive_adapter
 from ostrich.config import TelescopeProfile, list_profiles, load_profile
-from ostrich.ledger import connect, exec_retry, update_scan, utc_now
+from ostrich.ledger import connect, exec_retry, update_scan, update_vet_stats, utc_now
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB = REPO_ROOT / "scan_state.db"
@@ -343,19 +343,58 @@ def cmd_status(args: argparse.Namespace) -> None:
         return
     print(
         f"\n{'Scan Key':<16} | {'Tel':<7} | {'Status':<15} | {'S0 Job':>8} | {'S12 Job':>8} | "
-        f"{'Nt':>5} | {'Cands':>5} | {'MaxChi2':>7} | {'E2E(s)':>6} | Top Candidate"
+        f"{'Nt':>5} | {'Cands':>5} | {'Alerts':>6} | {'MaxChi2':>7} | {'E2E(s)':>6} | {'Verdict':<16} | Top Candidate"
     )
-    print("-" * 124)
+    print("-" * 148)
     for r in rows:
         nt = str(r["n_time"]) if r["n_time"] is not None else "-"
         nc = str(r["n_candidates"]) if r["n_candidates"] is not None else "-"
+        na = str(r["n_alerts"]) if "n_alerts" in r.keys() and r["n_alerts"] is not None else "-"
+        vd = (r["top_verdict"] or "-") if "top_verdict" in r.keys() else "-"
         mc = f"{r['max_chi2']:.2f}" if r["max_chi2"] is not None else "-"
         e2e = f"{r['e2e_wall_s']:.0f}" if r["e2e_wall_s"] is not None else "-"
         top = r["top_coord"] or (r["error_msg"][:26] if r["error_msg"] else "-")
         print(
             f"{r['scan_key']:<16} | {r['telescope']:<7} | {r['status']:<15} | "
             f"{(r['s0_job_id'] or '-'):>8} | {(r['s12_job_id'] or '-'):>8} | "
-            f"{nt:>5} | {nc:>5} | {mc:>7} | {e2e:>6} | {top}"
+            f"{nt:>5} | {nc:>5} | {na:>6} | {mc:>7} | {e2e:>6} | {vd:<16} | {top}"
+        )
+
+
+def cmd_vet(args: argparse.Namespace) -> None:
+    from ostrich.vet import vet_results_dir
+
+    targets: list[Path] = []
+    if args.results:
+        targets.append(args.results.expanduser().resolve())
+    elif args.all:
+        root = args.results_root.expanduser().resolve()
+        if root.exists():
+            targets = sorted(c.parent for c in root.rglob("candidates.csv"))
+    else:
+        raise SystemExit("Pass --results <dir> or --all to vet candidates.")
+
+    if not targets:
+        print("No candidates.csv files found to vet.")
+        return
+
+    print(f"\n{'Scan Key':<16} | {'Cands':>5} | {'Alerts':>6} | {'Top Verdict':<17} | Catalog Status")
+    print("-" * 92)
+    for rdir in targets:
+        res = vet_results_dir(
+            results_dir=rdir,
+            telescope=args.telescope,
+            online=not args.offline,
+            min_chi2=args.min_chi2,
+            edge_warn_px=args.edge_warn_px,
+            radio_radius_arcsec=args.radio_radius,
+            opt_radius_arcsec=args.opt_radius,
+        )
+        if args.db.exists():
+            update_vet_stats(args.db, res.scan_key, res.n_alerts, res.top_verdict)
+        print(
+            f"{res.scan_key:<16} | {res.total_candidates:>5} | {res.n_alerts:>6} | "
+            f"{res.top_verdict:<17} | {res.online_status}"
         )
 
 
@@ -440,6 +479,18 @@ def main() -> None:
     p_upd.add_argument("--candidates-csv", type=Path, default=None)
     p_upd.add_argument("--error", default=None)
     p_upd.set_defaults(func=cmd_update_state)
+
+    p_vet = sub.add_parser("vet", help="Triage candidates and cross-match against RACS, NVSS, SUMSS, Gaia DR3, and SIMBAD")
+    p_vet.add_argument("--results", type=Path, default=None, help="Single beam results directory containing candidates.csv")
+    p_vet.add_argument("--all", action="store_true", help="Vet all candidates.csv under --results-root")
+    p_vet.add_argument("--results-root", type=Path, default=DEFAULT_RESULTS)
+    p_vet.add_argument("--telescope", default=None, help="Override telescope profile (auto-inferred from path)")
+    p_vet.add_argument("--offline", action="store_true", help="Run fast local geometric/statistical triage only (no network)")
+    p_vet.add_argument("--min-chi2", type=float, default=None, help="Override profile chi2 threshold")
+    p_vet.add_argument("--edge-warn-px", type=int, default=384, help="Border margin in pixels for EDGE_ZONE flag")
+    p_vet.add_argument("--radio-radius", type=float, default=15.0, help="Radio catalog match radius in arcsec")
+    p_vet.add_argument("--opt-radius", type=float, default=5.0, help="Gaia DR3 match radius in arcsec")
+    p_vet.set_defaults(func=cmd_vet)
 
     p_st = sub.add_parser("status", help="Inspect SQLite scan ledger")
     p_st.add_argument("--limit", type=int, default=50)

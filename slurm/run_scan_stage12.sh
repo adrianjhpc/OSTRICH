@@ -88,3 +88,5 @@ echo "[E2E   ] Stage 2 wall: ${t_s2}s | Total Stage 1+2 E2E: ${t_e2e}s"
     --scan-key "$SCAN_KEY" --status DONE \
     --s1-wall "$t_s1" --s2-wall "$t_s2" --e2e-wall "$t_e2e" \
     --candidates-csv "$PLOTDIR/candidates.csv"
+
+"${SCANNER_CMD[@]}" --db "$SCAN_DB" vet --results "$PLOTDIR" --telescope "${OSTRICH_PROFILE:-askap}" --offline || true
