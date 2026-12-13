@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -24,8 +25,12 @@ class TelescopeProfile:
     hpc: dict[str, Any] = field(default_factory=dict)
 
 
+_POSIX_DEFAULT_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):-(.*?)\}")
+
+
 def _expand_env(obj: Any) -> Any:
     if isinstance(obj, str):
+        obj = _POSIX_DEFAULT_RE.sub(lambda m: os.environ.get(m.group(1)) or m.group(2), obj)
         return os.path.expandvars(obj)
     if isinstance(obj, list):
         return [_expand_env(v) for v in obj]

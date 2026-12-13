@@ -28,6 +28,28 @@ def _verify_checksum(data_file: Path, checksum_file: Path) -> None:
         raise RuntimeError(f"Checksum mismatch ({algo}) for {data_file.name}: expected {expected}, got {actual}")
 
 
+def _ensure_ca_bundle() -> None:
+    cur = os.environ.get("SSL_CERT_FILE")
+    if cur and Path(cur).is_file():
+        return
+    candidates: list[str] = []
+    try:
+        import certifi
+        candidates.append(certifi.where())
+    except ImportError:
+        pass
+    candidates.extend([
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/certs/ca-bundle.crt",
+        "/etc/ssl/certs/ca-certificates.crt",
+    ])
+    for ca in candidates:
+        if ca and Path(ca).is_file():
+            os.environ["SSL_CERT_FILE"] = ca
+            os.environ.setdefault("REQUESTS_CA_BUNDLE", ca)
+            return
+
+
 class CasdaAdapter(ArchiveAdapter):
     name = "casda"
 
@@ -42,6 +64,7 @@ class CasdaAdapter(ArchiveAdapter):
         password: str | None = None,
         token: str | None = None,
     ) -> None:
+        _ensure_ca_bundle()
         from astroquery.casda import Casda
 
         user = username or os.environ.get("CASDA_USER")
@@ -73,6 +96,7 @@ class CasdaAdapter(ArchiveAdapter):
         include_unreleased: bool = False,
         limit: int = 200,
     ) -> list[ObservationRecord]:
+        _ensure_ca_bundle()
         from astroquery.casda import Casda
         from astroquery.utils.tap.core import TapPlus
 

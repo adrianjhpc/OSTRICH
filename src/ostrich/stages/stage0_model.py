@@ -1,6 +1,7 @@
 """Stage 0: MS inspection, optional observatory pre-hooks, and WSClean continuum modeling."""
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 import numpy as np
@@ -63,7 +64,8 @@ def run_wsclean(
         for mount in ("/lustre", "/newlust"):
             if Path(mount).exists():
                 binds.extend(["-B", f"{mount}:{mount}"])
-        cmd = ["singularity", "exec", *binds, str(container), *wsclean_cmd]
+        runtime = shutil.which("apptainer") or shutil.which("singularity") or "apptainer"
+        cmd = [runtime, "exec", *binds, str(container), *wsclean_cmd]
     else:
         cmd = wsclean_cmd
 

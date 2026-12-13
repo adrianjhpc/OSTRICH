@@ -8,7 +8,7 @@
 set -euo pipefail
 
 
-module load singularity
+module load apptainer/1.0.2
 
 BASE="${OSTRICH_HOME:-/lustre/home/nx01/nx01/adrianj/ostrich}"
 export PYTHONPATH="$BASE/src:${PYTHONPATH:-}"
@@ -56,7 +56,7 @@ MODEL_PREFIX="$WORK_DIR/deep_model"
 CONT_FITS="${MODEL_PREFIX}-MFS-image.fits"
 echo "[STAGE0] Running Singularity WSClean (48 threads) -> $CONT_FITS"
 t0=$(date +%s)
-singularity exec -B /lustre:/lustre -B /newlust:/newlust "$WSCLEAN_SIF" \
+apptainer exec -B /lustre:/lustre -B /newlust:/newlust "$WSCLEAN_SIF" \
     wsclean -name "$MODEL_PREFIX" \
     -size 3584 3584 -scale 2asec -weight briggs 0.0 \
     -channels-out 4 -join-channels -fit-spectral-pol 2 \
