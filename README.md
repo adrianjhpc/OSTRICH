@@ -1,4 +1,4 @@
-# OSTRICH — Object-Storage Pipeline for Radio Event discoverY
+ OSTRICH Object-Storage Pipeline for Radio Event discoverY
 
 High-throughput, multi-telescope 4D `(time, frequency, y, x)` snapshot imaging and fast radio transient discovery engine built on `ducc0`, MPI, and object storage (`raw-daos`, `zarr-daos`, `zarr-s3`, and `zarr-posix`).
 
@@ -15,3 +15,5 @@ ostrich query --telescope askap --project EMU --obs-id 75059 --sub-id 20
 ostrich scan --telescope askap --obs-id 75059 --sub-id 20 --user your.email@org
 ostrich status
 ```
+=======
+# OSTRICH Object-Storage Transient Radio Imaging and Cube Hunter
