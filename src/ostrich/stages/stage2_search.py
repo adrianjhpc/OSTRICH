@@ -435,7 +435,7 @@ def search_subbands_mpi(
         print(
             f"[OPEN  ] mode={mode_label} backend={backend_label} | ranks={size} workers={workers}/rank | "
             f"shape={(n_time, n_freq, ny, nx)} chunks={chunks_desc} | tiles={len(tiles)} ({tile_size}x{tile_size}) | "
-            f"rfi_sigma={rfi_sigma} cont_mask={masked_pct:.2f}% wcs={'OK' if cel_wcs is not None else 'NONE'} | "
+            f"rfi_sigma={rfi_sigma} edge_pad={edge_pad} cont_mask={masked_pct:.2f}% wcs={'OK' if cel_wcs is not None else 'NONE'} | "
             f"open={t_open:.3f}s"
         )
 
@@ -567,10 +567,11 @@ def search_subbands_mpi(
 
         for fi in range(n_freq):
             score_map = chi2_global[fi]
-            score_map[:edge_pad, :] = 0
-            score_map[-edge_pad:, :] = 0
-            score_map[:, :edge_pad] = 0
-            score_map[:, -edge_pad:] = 0
+            if edge_pad > 0:
+                score_map[:edge_pad, :] = 0
+                score_map[-edge_pad:, :] = 0
+                score_map[:, :edge_pad] = 0
+                score_map[:, -edge_pad:] = 0
             if cont_mask is not None:
                 score_map[cont_mask] = 0
 
@@ -738,6 +739,7 @@ def main() -> None:
     p.add_argument("--mask-radius", type=int, default=24)
     p.add_argument("--rfi-sigma", type=float, default=5.0)
     p.add_argument("--candidates", type=int, default=15)
+    p.add_argument("--edge-pad", type=int, default=128)
     p.add_argument("--tile-size", type=int, default=512)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--cutout-workers", type=int, default=8, help="DAOSRawCube worker threads for 4D cutouts")
@@ -778,6 +780,7 @@ def main() -> None:
             raw_bands=raw_bands,
             raw_shape=(args.n_time, args.n_freq, args.ny, args.nx),
             n_cands=args.candidates,
+            edge_pad=max(args.edge_pad, 64),
             tile_size=args.tile_size,
             workers=args.workers,
             cutout_workers=args.cutout_workers,

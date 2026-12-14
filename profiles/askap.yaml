@@ -45,7 +45,7 @@ stage2:
   tile_size: 512
   rfi_sigma: 5.0
   rms_box_px: 299
-  edge_pad_px: 128
+  edge_pad_px: 384
   cont_mask_mjy: 10.0
   cont_mask_radius_px: 24
   match_radius_px: 5.0
