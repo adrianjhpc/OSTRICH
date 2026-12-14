@@ -85,6 +85,7 @@ if [[ "$PROF_STORAGE_COMPRESS" == "0" ]]; then S1_ARGS+=(--no-compress); fi
 S2_ARGS=(
     --backend "$BACKEND"
     "${STORE_ARGS[@]}"
+    --n-time "$N_TIME" --n-freq "$PROF_S1_N_FREQ" --ny "$PROF_S1_NY" --nx "$PROF_S1_NX"
     --continuum-fits "$CONT_FITS"
     --wcs-fits "$CONT_FITS"
     --plot-dir "$PLOTDIR"

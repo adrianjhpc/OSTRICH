@@ -18,3 +18,4 @@ backend_cmp_logs/
 *.out
 *.err
 .DS_Store
+benchmarks/results
