@@ -46,6 +46,7 @@ stage2:
   rfi_sigma: 5.0
   rms_box_px: 255
   edge_pad_px: 128
+  max_radius_px: 0
   cont_mask_mjy: 5.0
   cont_mask_radius_px: 20
   match_radius_px: 4.0

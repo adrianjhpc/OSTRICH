@@ -116,6 +116,7 @@ def profile_shell_exports(prof: TelescopeProfile) -> str:
         "PROF_S2_TILE_SIZE": str(int(s2.get("tile_size", 512))),
         "PROF_S2_RFI_SIGMA": str(s2.get("rfi_sigma", 5.0)),
         "PROF_S2_EDGE_PAD_PX": str(int(s2.get("edge_pad_px", 128))),
+        "PROF_S2_MAX_RADIUS_PX": str(int(s2.get("max_radius_px", 0))),
         "PROF_S2_CONT_MASK_MJY": str(s2.get("cont_mask_mjy", 10.0)),
         "PROF_S2_CONT_MASK_RADIUS_PX": str(int(s2.get("cont_mask_radius_px", 24))),
         "PROF_S2_MAX_CANDIDATES": str(int(s2.get("max_candidates", 15))),

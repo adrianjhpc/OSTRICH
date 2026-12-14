@@ -94,6 +94,7 @@ S2_ARGS+=(--rfi-sigma "$PROF_S2_RFI_SIGMA")
 S2_ARGS+=(--mask-thresh-mjy "$PROF_S2_CONT_MASK_MJY")
 S2_ARGS+=(--mask-radius "$PROF_S2_CONT_MASK_RADIUS_PX")
 S2_ARGS+=(--edge-pad "$PROF_S2_EDGE_PAD_PX")
+S2_ARGS+=(--max-radius-px "$PROF_S2_MAX_RADIUS_PX")
 S2_ARGS+=(--workers "$PROF_HPC_S2_WPR")
 S2_ARGS+=(--candidates "$PROF_S2_MAX_CANDIDATES")
 

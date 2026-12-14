@@ -305,6 +305,7 @@ def search_subbands_mpi(
     n_cands: int = 15,
     half: int = 64,
     edge_pad: int = 128,
+    max_radius_px: int = 0,
     tile_size: int = 512,
     workers: int = 8,
     cutout_workers: int = 8,
@@ -411,6 +412,10 @@ def search_subbands_mpi(
 
     cel_wcs = _load_celestial_wcs(arr, wcs_fits or continuum_fits) if (rank == 0 and not io_only) else None
 
+    pb_mask = None
+    if rank == 0 and not io_only and max_radius_px > 0:
+        yy, xx = np.ogrid[:ny, :nx]
+        pb_mask = ((yy - (ny - 1) / 2.0) ** 2 + (xx - (nx - 1) / 2.0) ** 2) > (float(max_radius_px) ** 2)
     cont_mask = None
     masked_pct = 0.0
     if rank == 0 and not io_only and continuum_fits is not None:
@@ -435,7 +440,7 @@ def search_subbands_mpi(
         print(
             f"[OPEN  ] mode={mode_label} backend={backend_label} | ranks={size} workers={workers}/rank | "
             f"shape={(n_time, n_freq, ny, nx)} chunks={chunks_desc} | tiles={len(tiles)} ({tile_size}x{tile_size}) | "
-            f"rfi_sigma={rfi_sigma} edge_pad={edge_pad} cont_mask={masked_pct:.2f}% wcs={'OK' if cel_wcs is not None else 'NONE'} | "
+            f"rfi_sigma={rfi_sigma} edge_pad={edge_pad} max_r={max_radius_px if max_radius_px > 0 else 'off'} cont_mask={masked_pct:.2f}% wcs={'OK' if cel_wcs is not None else 'NONE'} | "
             f"open={t_open:.3f}s"
         )
 
@@ -572,6 +577,8 @@ def search_subbands_mpi(
                 score_map[-edge_pad:, :] = 0
                 score_map[:, :edge_pad] = 0
                 score_map[:, -edge_pad:] = 0
+            if pb_mask is not None:
+                score_map[pb_mask] = 0
             if cont_mask is not None:
                 score_map[cont_mask] = 0
 
@@ -740,6 +747,7 @@ def main() -> None:
     p.add_argument("--rfi-sigma", type=float, default=5.0)
     p.add_argument("--candidates", type=int, default=15)
     p.add_argument("--edge-pad", type=int, default=128)
+    p.add_argument("--max-radius-px", type=int, default=0, help="Circular PB mask radius in px (0=off)")
     p.add_argument("--tile-size", type=int, default=512)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--cutout-workers", type=int, default=8, help="DAOSRawCube worker threads for 4D cutouts")
@@ -781,6 +789,7 @@ def main() -> None:
             raw_shape=(args.n_time, args.n_freq, args.ny, args.nx),
             n_cands=args.candidates,
             edge_pad=max(args.edge_pad, 64),
+            max_radius_px=max(args.max_radius_px, 0),
             tile_size=args.tile_size,
             workers=args.workers,
             cutout_workers=args.cutout_workers,
