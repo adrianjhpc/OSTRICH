@@ -34,7 +34,11 @@ RADIO_CATALOGS: list[tuple[str, str, str, tuple[str, ...]]] = [
     ("SUMSS", "VIII/81B/sumss212", "St", ("St", "Sp")),
 ]
 
-ESA_GAIA_TAP_URL = "https://gea.esac.esa.int/tap-server/tap/sync"
+GAIA_TAP_MIRRORS = (
+    ("gea.esac.esa.int", "https://gea.esac.esa.int/tap-server/tap/sync", "gaiadr3.gaia_source"),
+    ("gaia.ari.uni-heidelberg.de", "https://gaia.ari.uni-heidelberg.de/tap/sync", "gaiadr3.gaia_source"),
+    ("mast.stsci.edu", "https://mast.stsci.edu/vo-tap/api/v0.1/gaiadr3/sync", "dbo.gaia_source"),
+)
 
 
 @dataclass
@@ -179,45 +183,57 @@ def _query_radio_vizier(
     )
 
 
-def _query_gaia_dr3(coords: SkyCoord, radius_arcsec: float = 5.0, timeout_s: int = 25) -> dict[int, str]:
-    import requests
+def _query_gaia_dr3(
+    coords: SkyCoord, radius_arcsec: float = 5.0, timeout_s: int = 25
+) -> tuple[dict[int, str], str]:
+    import gzip, requests
 
     r_deg = radius_arcsec / 3600.0
-    clauses = [
+    where = " OR ".join(
         f"1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {c.ra.deg:.6f}, {c.dec.deg:.6f}, {r_deg:.6f}))"
         for c in coords
-    ]
-    adql = (
-        "SELECT source_id, ra, dec, phot_g_mean_mag, parallax "
-        "FROM gaiadr3.gaia_source WHERE " + " OR ".join(clauses)
     )
-    resp = requests.post(
-        ESA_GAIA_TAP_URL,
-        data={"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "csv", "QUERY": adql},
-        timeout=timeout_s,
-    )
-    resp.raise_for_status()
-    rows = list(csv.DictReader(io.StringIO(resp.text)))
+    rows, used, last_err = None, "", None
+    for name, url, tbl in GAIA_TAP_MIRRORS:
+        adql = f"SELECT source_id, ra, dec, phot_g_mean_mag, parallax FROM {tbl} WHERE {where}"
+        try:
+            resp = requests.post(
+                url,
+                data={"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "csv", "QUERY": adql},
+                timeout=timeout_s,
+            )
+            resp.raise_for_status()
+            raw = gzip.decompress(resp.content) if resp.content[:2] == b"\x1f\x8b" else resp.content
+            body = raw.decode("utf-8", errors="replace").lstrip()
+            if body.startswith("<"):
+                raise ValueError("Non-CSV response")
+            rdr = csv.DictReader(io.StringIO(body))
+            hdr = {h.strip().lower() for h in (rdr.fieldnames or [])}
+            if not {"source_id", "ra", "dec"}.issubset(hdr):
+                raise ValueError(f"Bad header: {sorted(hdr)[:4]}")
+            rows = [{k.strip().lower(): v for k, v in r.items() if k} for r in rdr]
+            used = name
+            break
+        except Exception as exc:
+            last_err = exc
+    if rows is None:
+        raise RuntimeError(f"All Gaia mirrors failed: {last_err}")
     if not rows:
-        return {}
+        return {}, used
 
-    g_coords = SkyCoord(
-        ra=[float(r["ra"]) for r in rows] * u.deg,
-        dec=[float(r["dec"]) for r in rows] * u.deg,
-        frame="icrs",
-    )
-    idx, sep2d, _ = coords.match_to_catalog_sky(g_coords)
+    gc = SkyCoord(ra=[float(r["ra"]) for r in rows] * u.deg, dec=[float(r["dec"]) for r in rows] * u.deg, frame="icrs")
+    idx, sep2d, _ = coords.match_to_catalog_sky(gc)
     hits: dict[int, str] = {}
     for i, (gi, sep) in enumerate(zip(idx, sep2d)):
-        sep_as = float(sep.arcsec)
-        if sep_as <= radius_arcsec:
+        sa = float(sep.arcsec)
+        if sa <= radius_arcsec:
             r = rows[int(gi)]
-            gmag = _parse_float(r.get("phot_g_mean_mag"))
-            plx = _parse_float(r.get("parallax"))
-            mag_s = f" G={gmag:.1f}" if gmag is not None else ""
-            plx_s = f" plx={plx:.1f}mas" if (plx is not None and plx > 1.0) else ""
-            hits[i] = f"GaiaDR3 {r['source_id']} ({sep_as:.1f}\"{mag_s}{plx_s})"
-    return hits
+            gm, plx = _parse_float(r.get("phot_g_mean_mag")), _parse_float(r.get("parallax"))
+            ms = f" G={gm:.1f}" if gm is not None else ""
+            ps = f" plx={plx:.1f}mas" if (plx is not None and plx > 1.0) else ""
+            hits[i] = f"GaiaDR3 {r['source_id']} ({sa:.1f}\"{ms}{ps})"
+    return hits, used
+
 
 
 def _query_simbad(
@@ -366,8 +382,8 @@ def vet_results_dir(
         except Exception as exc:
             status_parts.append(f"VizieR(ERR:{type(exc).__name__})")
         try:
-            gaia_matches = _query_gaia_dr3(coords, radius_arcsec=opt_radius_arcsec)
-            status_parts.append("GaiaDR3(OK)")
+            gaia_matches, gm = _query_gaia_dr3(coords, radius_arcsec=opt_radius_arcsec)
+            status_parts.append(f"GaiaDR3({gm})")
         except Exception as exc:
             status_parts.append(f"GaiaDR3(ERR:{type(exc).__name__})")
         try:
