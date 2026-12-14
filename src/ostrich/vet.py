@@ -37,7 +37,7 @@ RADIO_CATALOGS: list[tuple[str, str, str, tuple[str, ...]]] = [
 GAIA_TAP_MIRRORS = (
     ("gea.esac.esa.int", "https://gea.esac.esa.int/tap-server/tap/sync", "gaiadr3.gaia_source"),
     ("gaia.ari.uni-heidelberg.de", "https://gaia.ari.uni-heidelberg.de/tap/sync", "gaiadr3.gaia_source"),
-    ("mast.stsci.edu", "https://mast.stsci.edu/vo-tap/api/v0.1/gaiadr3/sync", "dbo.gaia_source"),
+    ("dc.g-vo.org", "https://dc.g-vo.org/tap/sync", "gaia.dr3lite"),
 )
 
 
@@ -82,8 +82,8 @@ def _pick_vizier_mirror(timeout_s: int = 20) -> str:
 
 
 def _extract_coord(row: Any, colnames: list[str]) -> SkyCoord | None:
-    ra_col = next((c for c in ("_RAJ2000", "RAJ2000", "RAdeg", "ra", "RA") if c in colnames), None)
-    de_col = next((c for c in ("_DEJ2000", "DEJ2000", "DEdeg", "dec", "DE", "DEC") if c in colnames), None)
+    ra_col = next((c for c in ("_RAJ2000", "RA_ICRS", "RAJ2000", "RAdeg", "ra", "RA") if c in colnames), None)
+    de_col = next((c for c in ("_DEJ2000", "DE_ICRS", "DEJ2000", "DEdeg", "dec", "DE", "DEC") if c in colnames), None)
     if not ra_col or not de_col:
         return None
     ra_v, de_v = _parse_float(row[ra_col]), _parse_float(row[de_col])
@@ -183,14 +183,45 @@ def _query_radio_vizier(
     )
 
 
-def _query_gaia_dr3(
-    coords: SkyCoord, radius_arcsec: float = 5.0, timeout_s: int = 25
+def _query_gaia_vizier(
+    coords: SkyCoord, radius_arcsec: float = 5.0, mirror: str | None = None, timeout_s: int = 25
 ) -> tuple[dict[int, str], str]:
+    from astroquery.vizier import Vizier
+
+    srv = mirror or _pick_vizier_mirror(timeout_s=timeout_s)
+    v = Vizier(
+        columns=["_RAJ2000", "_DEJ2000", "RA_ICRS", "DE_ICRS", "Source", "Gmag", "Plx"],
+        row_limit=200, timeout=timeout_s, vizier_server=srv,
+    )
+    tables = v.query_region(coords, radius=radius_arcsec * u.arcsec, catalog="I/355/gaiadr3")
+    best: dict[int, tuple[float, str]] = {}
+    if tables:
+        cols = list(tables[0].colnames)
+        for row in tables[0]:
+            qi = int(row["_q"]) - 1 if "_q" in cols else 0
+            rc = _extract_coord(row, cols) if 0 <= qi < len(coords) else None
+            sa = float(coords[qi].separation(rc).arcsec) if rc is not None else 999.0
+            if sa <= radius_arcsec and (qi not in best or sa < best[qi][0]):
+                gm = _parse_float(row["Gmag"]) if "Gmag" in cols else None
+                plx = _parse_float(row["Plx"]) if "Plx" in cols else None
+                ms = f" G={gm:.1f}" if gm is not None else ""
+                ps = f" plx={plx:.1f}mas" if (plx is not None and plx > 1.0) else ""
+                best[qi] = (sa, f"GaiaDR3 {str(row['Source']).strip()} ({sa:.1f}\"{ms}{ps})")
+    return {k: v_[1] for k, v_ in best.items()}, f"VizieR:{srv}"
+
+
+def _query_gaia_dr3(
+    coords: SkyCoord, radius_arcsec: float = 5.0, timeout_s: int = 25, vizier_mirror: str | None = None
+) -> tuple[dict[int, str], str]:
+    try:
+        return _query_gaia_vizier(coords, radius_arcsec=radius_arcsec, mirror=vizier_mirror, timeout_s=timeout_s)
+    except Exception:
+        pass
     import gzip, requests
 
     r_deg = radius_arcsec / 3600.0
     where = " OR ".join(
-        f"1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {c.ra.deg:.6f}, {c.dec.deg:.6f}, {r_deg:.6f}))"
+        f"DISTANCE(ra, dec, {c.ra.deg:.6f}, {c.dec.deg:.6f}) <= {r_deg:.6f}"
         for c in coords
     )
     rows, used, last_err = None, "", None
@@ -369,6 +400,7 @@ def vet_results_dir(
     simbad_matches: dict[int, str] = {}
     status_parts: list[str] = []
 
+    vizier_mirror: str | None = None
     if online:
         _ensure_ca_bundle()
         try:
@@ -378,11 +410,12 @@ def vet_results_dir(
                 bright_radius_arcmin=bright_radius_arcmin,
                 bright_flux_mjy=bright_flux_mjy,
             )
+            vizier_mirror = mirror
             status_parts.append(f"VizieR({mirror})")
         except Exception as exc:
             status_parts.append(f"VizieR(ERR:{type(exc).__name__})")
         try:
-            gaia_matches, gm = _query_gaia_dr3(coords, radius_arcsec=opt_radius_arcsec)
+            gaia_matches, gm = _query_gaia_dr3(coords, radius_arcsec=opt_radius_arcsec, vizier_mirror=vizier_mirror)
             status_parts.append(f"GaiaDR3({gm})")
         except Exception as exc:
             status_parts.append(f"GaiaDR3(ERR:{type(exc).__name__})")
