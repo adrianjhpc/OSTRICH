@@ -486,14 +486,17 @@ def main() -> None:
                     chunks=(args.slab_t, 1, args.spatial_chunk, args.spatial_chunk),
                     dtype="float32",
                 )
-                if args.no_compress:
-                    import inspect
-                    sig_params = inspect.signature(zarr.open_array).parameters
-                    if "compressor" in sig_params:
+                if int(zarr.__version__.split(".")[0]) >= 3:
+                    v3_kw = {k: v for k, v in create_kwargs.items() if k not in ("path", "mode", "compressor", "compressors")}
+                    v3_kw["name"] = create_kwargs.get("path", "residual_4d")
+                    v3_kw["overwrite"] = True
+                    if args.no_compress:
+                        v3_kw["compressors"] = []
+                    arr0 = zarr.create_array(**v3_kw)
+                else:
+                    if args.no_compress:
                         create_kwargs["compressor"] = None
-                    elif "compressors" in sig_params:
-                        create_kwargs["compressors"] = []
-                arr0 = zarr.open_array(**create_kwargs)
+                    arr0 = zarr.open_array(**create_kwargs)
                 arr0.attrs["wcs_header"] = wcs_str
                 arr0.attrs["band_freqs_mhz"] = meta["band_freqs_mhz"]
             compress_flag = False if raw_bands is not None else (not args.no_compress)

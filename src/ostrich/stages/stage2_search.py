@@ -349,10 +349,9 @@ def search_subbands_mpi(
         tc0 = time.perf_counter()
         if backend == "raw-daos":
             assert raw_bands is not None
-            per_band = [
-                raw_bands[fi].read_cutouts((n_time, ny, nx), coords, half=half, workers=cutout_workers)
-                for fi in range(n_freq)
-            ]
+            per_band = DAOSRawCube.read_cutouts_4d(
+                raw_bands, (n_time, ny, nx), coords, half=half, workers_per_band=max(2, cutout_workers // 2)
+            )
             fetched = [np.stack([per_band[fi][i] for fi in range(n_freq)], axis=1) for i in range(len(coords))]
         else:
             fetched = []
