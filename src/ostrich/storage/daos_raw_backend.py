@@ -9,7 +9,7 @@ import numpy as np
 def _ensure_external_zarr_daos() -> None:
     import sys
     from pathlib import Path
-    for var in ("OSTRICH_ZARR_DAOS_PATH", "OSPREY_ZARR_DAOS_PATH"):
+    for var in ("OSTRICH_ZARR_DAOS_PATH"):
         ext = os.environ.get(var)
         if ext and Path(ext).exists() and ext not in sys.path:
             sys.path.insert(0, ext)
