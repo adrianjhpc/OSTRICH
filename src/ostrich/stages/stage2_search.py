@@ -13,6 +13,7 @@ def _ensure_external_zarr_daos() -> None:
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import csv
+import math
 import resource
 import sys
 import time
@@ -128,10 +129,59 @@ def _select_valid_time_mask(cube: np.ndarray, rfi_sigma: float, chunk_t: int = 3
     return valid
 
 
+def _parse_burst_widths(spec: str | None) -> tuple[int, ...]:
+    if not spec:
+        return ()
+    return tuple(sorted({int(tok.strip()) for tok in spec.split(",") if tok.strip() and int(tok.strip()) >= 1}))
+
+
+def _compute_cutout_spatial_metrics(
+    cut: np.ndarray,
+    fi: int,
+    peak_t: int,
+    valid_b: np.ndarray,
+    half: int,
+    burst_w: int,
+    trig: str,
+) -> tuple[float, float]:
+    """Return (stamp_snr, ring_ext_frac) from burst-averaged or peak-frame 2D cutout."""
+    n_time = cut.shape[0]
+    if trig in ("burst", "both") and burst_w > 1:
+        lo = max(0, peak_t - burst_w // 2)
+        hi = min(n_time, lo + burst_w)
+        lo = max(0, hi - burst_w)
+        sel = valid_b[lo:hi]
+        stamp = np.nanmean(cut[lo:hi, fi][sel], axis=0) if np.any(sel) else cut[peak_t, fi]
+    else:
+        stamp = cut[peak_t, fi]
+
+    ny_c, nx_c = stamp.shape
+    yy, xx = np.ogrid[:ny_c, :nx_c]
+    rr2 = (yy - half) ** 2 + (xx - half) ** 2
+    ann = stamp[(rr2 >= 16 * 16) & (rr2 <= 56 * 56)]
+    ann = ann[np.isfinite(ann)]
+    if ann.size < 16 or not np.isfinite(stamp[half, half]):
+        return 0.0, 1.0
+    med = float(np.median(ann))
+    mad = 1.4826 * float(np.median(np.abs(ann - med)))
+    amp = float(stamp[half, half]) - med
+    stamp_snr = amp / mad if mad > 0 else 0.0
+    ring = stamp[(rr2 >= 14 * 14) & (rr2 <= 44 * 44)]
+    ring = ring[np.isfinite(ring)] - med
+    ring_ext_frac = float(np.mean(ring >= 0.5 * amp)) if (amp > 0 and ring.size > 0) else 1.0
+    return stamp_snr, ring_ext_frac
+
+
 def _fast_chisquare_gemm(
-    tile: np.ndarray, valid_t: np.ndarray, window_size: int = 299, step: int = 69, chunk_t: int = 4
-) -> np.ndarray:
-    """Streaming, L3-resident equivalent of vaster.vastfast.cube.Filter.fmap('chisquare')."""
+    tile: np.ndarray,
+    valid_t: np.ndarray,
+    window_size: int = 299,
+    step: int = 69,
+    chunk_t: int = 4,
+    burst_widths: tuple[int, ...] = (),
+    split_burst: bool = False,
+) -> np.ndarray | tuple[np.ndarray, ...]:
+    """Streaming, L3-resident VASTER chi-square + optional detrended positive boxcar burst finder."""
     valid_idx = np.flatnonzero(valid_t)
     n_valid = len(valid_idx)
     ny, nx = tile.shape[1], tile.shape[2]
@@ -142,7 +192,15 @@ def _fast_chisquare_gemm(
     if ky < 2 or kx < 2:
         flt = Filter(tile[valid_t])
         flt.fmap("chisquare")
-        return np.nan_to_num(flt.map, nan=0.0, posinf=0.0, neginf=0.0)
+        chi2_fb = np.nan_to_num(flt.map, nan=0.0, posinf=0.0, neginf=0.0)
+        if not burst_widths:
+            return chi2_fb
+        z_f = np.zeros((ny, nx), dtype=np.float32)
+        z_t = np.zeros((ny, nx), dtype=np.int32)
+        z_w = np.zeros((ny, nx), dtype=np.int16)
+        if split_burst:
+            return chi2_fb, z_f, z_t, z_w, z_f.copy(), z_t.copy(), z_w.copy()
+        return chi2_fb, z_f, z_t, z_w
 
     ynew, xnew = np.arange(ny), np.arange(nx)
     W_y = np.empty((ny, ky), dtype=np.float32)
@@ -188,6 +246,35 @@ def _fast_chisquare_gemm(
             cnt_acc += tc
     mean = (mean_acc / np.maximum(cnt_acc, 1)).astype(np.float32)
 
+    min_bg = 12 if n_valid >= 120 else 6
+    active_specs: list[tuple[int, int, int, int, np.float32, np.float32, np.float32, bool]] = []
+    for w in sorted({int(x) for x in burst_widths if int(x) >= 1}):
+        bg = max(min_bg, w)
+        L = w + 2 * bg
+        if L <= n_valid:
+            stride = 1 if w <= 3 else max(1, w // 2)
+            alpha = np.float32(w / (2.0 * bg))
+            inv_norm = np.float32(1.0 / math.sqrt(w * (1.0 + w / (2.0 * bg))))
+            inv_plain = np.float32(1.0 / math.sqrt(w))
+            is_short = (not split_burst) or (w <= 6)
+            active_specs.append((w, bg, L, stride, alpha, inv_norm, inv_plain, is_short))
+
+    if active_specs:
+        R = max(spec[2] for spec in active_specs) + 1
+        P = np.zeros((R, ny, nx), dtype=np.float32)
+        best_snr = np.zeros((ny, nx), dtype=np.float32)
+        best_t = np.zeros((ny, nx), dtype=np.int32)
+        best_w = np.zeros((ny, nx), dtype=np.int16)
+        med_snr = np.zeros((ny, nx), dtype=np.float32) if split_burst else None
+        med_t = np.zeros((ny, nx), dtype=np.int32) if split_burst else None
+        med_w = np.zeros((ny, nx), dtype=np.int16) if split_burst else None
+        tmp_on = np.empty((ny, nx), dtype=np.float32)
+        tmp_bg = np.empty((ny, nx), dtype=np.float32)
+        tmp_plain = np.empty((ny, nx), dtype=np.float32)
+        k_frame = 0
+    else:
+        P = best_snr = best_t = best_w = med_snr = med_t = med_w = tmp_on = tmp_bg = tmp_plain = None
+
     chi2_acc = np.zeros((ny, nx), dtype=np.float64)
     for c0 in range(0, n_valid, chunk_t):
         idx = valid_idx[c0 : c0 + chunk_t]
@@ -214,10 +301,54 @@ def _fast_chisquare_gemm(
         np.matmul(W_y, tmp, out=b2)
         np.subtract(b, mean, out=b)
         np.divide(b, b2, out=b)
+        if active_specs:
+            b_finite = bool(np.isfinite(b).all())
+            for ti in range(tc):
+                k_frame += 1
+                cur = k_frame % R
+                prev = (k_frame - 1) % R
+                zf = b[ti] if b_finite else np.nan_to_num(b[ti], nan=0.0, posinf=0.0, neginf=0.0)
+                np.add(P[prev], zf, out=P[cur])
+                for w, bg, L, stride, alpha, inv_norm, inv_plain, is_short in active_specs:
+                    if k_frame >= L and (k_frame - L) % stride == 0:
+                        i_r1 = cur
+                        i_r0 = (k_frame - bg) % R
+                        i_l1 = (k_frame - bg - w) % R
+                        i_l0 = (k_frame - L) % R
+                        np.subtract(P[i_r0], P[i_l1], out=tmp_on)
+                        np.multiply(tmp_on, inv_plain, out=tmp_plain)
+                        np.subtract(P[i_r1], P[i_r0], out=tmp_bg)
+                        tmp_bg += P[i_l1]
+                        tmp_bg -= P[i_l0]
+                        tmp_bg *= alpha
+                        np.subtract(tmp_on, tmp_bg, out=tmp_on)
+                        tmp_on *= inv_norm
+                        np.minimum(tmp_on, tmp_plain, out=tmp_on)
+                        tgt_snr = best_snr if is_short else med_snr
+                        tgt_t = best_t if is_short else med_t
+                        tgt_w = best_w if is_short else med_w
+                        better = tmp_on > tgt_snr
+                        if better.any():
+                            tgt_snr[better] = tmp_on[better]
+                            tgt_t[better] = int(valid_idx[k_frame - bg - (w // 2) - 1])
+                            tgt_w[better] = w
         np.multiply(b, b, out=b)
         chi2_acc += b.sum(axis=0, dtype=np.float64)
 
-    return np.nan_to_num((chi2_acc / (n_valid - 1)).astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    chi2_map = np.nan_to_num((chi2_acc / (n_valid - 1)).astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    if not burst_widths:
+        return chi2_map
+    if best_snr is None:
+        best_snr = np.zeros((ny, nx), dtype=np.float32)
+        best_t = np.zeros((ny, nx), dtype=np.int32)
+        best_w = np.zeros((ny, nx), dtype=np.int16)
+    if split_burst:
+        if med_snr is None:
+            med_snr = np.zeros((ny, nx), dtype=np.float32)
+            med_t = np.zeros((ny, nx), dtype=np.int32)
+            med_w = np.zeros((ny, nx), dtype=np.int16)
+        return chi2_map, best_snr, best_t, best_w, med_snr, med_t, med_w
+    return chi2_map, best_snr, best_t, best_w
 
 
 def _save_candidate_plot(
@@ -235,6 +366,9 @@ def _save_candidate_plot(
     good_t_mask: np.ndarray,
     half: int,
     band_labels: list[str],
+    burst_snr: float = 0.0,
+    burst_w: int = 0,
+    trigger: str = "chi2",
 ) -> None:
     n_time, n_freq = cut.shape[0], cut.shape[1]
     dyn_mjy = cut[:, :, half, half] * 1e3
@@ -273,8 +407,14 @@ def _save_candidate_plot(
     ax_dyn.set_ylabel("Sub-band")
     fig.colorbar(im_d, ax=ax_dyn, label="Flux (mJy/beam)", fraction=0.046, pad=0.04)
 
-    ax_lc = fig.add_subplot(gs[1, :])
     t_axis = np.arange(n_time)
+    if burst_w > 0 and burst_snr > 0:
+        ax_lc = fig.add_subplot(gs[1, 0])
+        ax_zm = fig.add_subplot(gs[1, 1])
+    else:
+        ax_lc = fig.add_subplot(gs[1, :])
+        ax_zm = None
+
     for b in range(n_freq):
         lw = 1.8 if b == fi else 0.9
         alpha = 1.0 if b == fi else 0.65
@@ -284,13 +424,30 @@ def _save_candidate_plot(
     ax_lc.set_title("Sub-Band Light Curves (* = triggering band)")
     ax_lc.set_xlabel("Time index")
     ax_lc.set_ylabel("Flux (mJy/beam)")
-    ax_lc.legend(loc="upper right", ncol=min(n_freq + 1, 5), fontsize=9)
+    ax_lc.legend(loc="upper right", ncol=min(n_freq + 1, 3 if ax_zm is not None else 5), fontsize=8)
     ax_lc.grid(True, alpha=0.25)
 
+    if ax_zm is not None:
+        pad = max(25, 4 * burst_w)
+        t0, t1 = max(0, peak_t - pad), min(n_time, peak_t + pad + 1)
+        for b in range(n_freq):
+            lw = 2.0 if b == fi else 0.8
+            alpha = 1.0 if b == fi else 0.45
+            ax_zm.plot(t_axis[t0:t1], dyn_masked[t0:t1, b], lw=lw, alpha=alpha)
+        ax_zm.axvspan(max(0, peak_t - burst_w / 2.0), min(n_time, peak_t + burst_w / 2.0), color="gold", alpha=0.28, label=f"W={burst_w}f")
+        ax_zm.axvline(peak_t, color="black", ls="--", lw=1.0, alpha=0.8)
+        ax_zm.axhline(0.0, color="gray", lw=0.6, alpha=0.6)
+        ax_zm.set_title(f"Burst Zoom (t={peak_t} ± {pad}, {burst_snr:.1f}σ, W={burst_w}f)")
+        ax_zm.set_xlabel("Time index")
+        ax_zm.set_ylabel("Flux (mJy/beam)")
+        ax_zm.legend(loc="upper right", fontsize=8)
+        ax_zm.grid(True, alpha=0.25)
+
+    burst_tag = f" | Burst={burst_snr:.1f}σ (W={burst_w}f, {trigger})" if burst_snr > 0 else ""
     fig.suptitle(
         f"Candidate #{rank_idx} | {coord_str} | (Y={cy}, X={cx}) | "
-        f"Band {fi} ({bands_hit}/{n_freq}) | Chi2={score:.2f} | Peak={peak_flux_jy * 1e3:.2f} mJy/b",
-        fontsize=11,
+        f"Band {fi} ({bands_hit}/{n_freq}) | Chi2={score:.2f}{burst_tag} | Peak={peak_flux_jy * 1e3:.2f} mJy/b",
+        fontsize=10.5,
         fontweight="bold",
     )
     fig.savefig(out_path, dpi=150)
@@ -318,6 +475,8 @@ def search_subbands_mpi(
     io_only: bool = False,
     cutouts_only: bool = False,
     coords_csv: Path | None = None,
+    burst_widths: tuple[int, ...] = (),
+    n_burst_cands: int | None = None,
 ) -> None:
     comm = MPI.COMM_WORLD
     rank = comm.Get_rank()
@@ -446,7 +605,15 @@ def search_subbands_mpi(
     all_work = [(fi, ti, bounds) for fi in range(n_freq) for ti, bounds in enumerate(tiles)]
     my_work = all_work[rank::size]
 
+    use_burst = bool(burst_widths) and not io_only
+    use_split_burst = use_burst and any(w <= 6 for w in burst_widths) and any(w > 6 for w in burst_widths)
     chi2_local = None if io_only else np.zeros((n_freq, ny, nx), dtype=np.float32)
+    burst_snr_local = np.zeros((n_freq, ny, nx), dtype=np.float32) if use_burst else None
+    burst_t_local = np.zeros((n_freq, ny, nx), dtype=np.int32) if use_burst else None
+    burst_w_local = np.zeros((n_freq, ny, nx), dtype=np.int16) if use_burst else None
+    med_snr_local = np.zeros((n_freq, ny, nx), dtype=np.float32) if use_split_burst else None
+    med_t_local = np.zeros((n_freq, ny, nx), dtype=np.int32) if use_split_burst else None
+    med_w_local = np.zeros((n_freq, ny, nx), dtype=np.int16) if use_split_burst else None
     good_t_local = np.zeros((n_freq, n_time), dtype=np.int32)
     min_valid_local = np.full(n_freq, n_time, dtype=np.int32)
     io_sum_local = np.zeros(n_freq, dtype=np.float64)
@@ -499,12 +666,29 @@ def search_subbands_mpi(
 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
-            chi2_s = _fast_chisquare_gemm(tile, valid_t)
+            if use_split_burst:
+                chi2_s, bsnr_s, bt_s, bw_s, msnr_s, mt_s, mw_s = _fast_chisquare_gemm(
+                    tile, valid_t, burst_widths=burst_widths, split_burst=True
+                )
+            elif use_burst:
+                chi2_s, bsnr_s, bt_s, bw_s = _fast_chisquare_gemm(tile, valid_t, burst_widths=burst_widths)
+            else:
+                chi2_s = _fast_chisquare_gemm(tile, valid_t)
         del tile
         t_f = time.perf_counter() - tf0
 
         assert chi2_local is not None
         chi2_local[fi, y0:y1, x0:x1] = chi2_s
+        if use_burst:
+            assert burst_snr_local is not None and burst_t_local is not None and burst_w_local is not None
+            burst_snr_local[fi, y0:y1, x0:x1] = bsnr_s
+            burst_t_local[fi, y0:y1, x0:x1] = bt_s
+            burst_w_local[fi, y0:y1, x0:x1] = bw_s
+        if use_split_burst:
+            assert med_snr_local is not None and med_t_local is not None and med_w_local is not None
+            med_snr_local[fi, y0:y1, x0:x1] = msnr_s
+            med_t_local[fi, y0:y1, x0:x1] = mt_s
+            med_w_local[fi, y0:y1, x0:x1] = mw_s
         return fi, t_r, t_f, n_valid, valid_t, item_retries
 
     comm.Barrier()
@@ -540,6 +724,20 @@ def search_subbands_mpi(
         comm.Reduce(good_t_local, good_t_global, op=MPI.SUM, root=0)
         comm.Reduce(min_valid_local, min_valid_global, op=MPI.MIN, root=0)
         comm.Reduce(flt_sum_local, flt_sum_global, op=MPI.SUM, root=0)
+        burst_snr_global = np.zeros_like(burst_snr_local) if (use_burst and rank == 0) else None
+        burst_t_global = np.zeros_like(burst_t_local) if (use_burst and rank == 0) else None
+        burst_w_global = np.zeros_like(burst_w_local) if (use_burst and rank == 0) else None
+        med_snr_global = np.zeros_like(med_snr_local) if (use_split_burst and rank == 0) else None
+        med_t_global = np.zeros_like(med_t_local) if (use_split_burst and rank == 0) else None
+        med_w_global = np.zeros_like(med_w_local) if (use_split_burst and rank == 0) else None
+        if use_burst:
+            comm.Reduce(burst_snr_local, burst_snr_global, op=MPI.SUM, root=0)
+            comm.Reduce(burst_t_local, burst_t_global, op=MPI.SUM, root=0)
+            comm.Reduce(burst_w_local, burst_w_global, op=MPI.SUM, root=0)
+        if use_split_burst:
+            comm.Reduce(med_snr_local, med_snr_global, op=MPI.SUM, root=0)
+            comm.Reduce(med_t_local, med_t_global, op=MPI.SUM, root=0)
+            comm.Reduce(med_w_local, med_w_global, op=MPI.SUM, root=0)
 
     comm.Barrier()
     t_search = time.perf_counter() - t_search0
@@ -591,34 +789,116 @@ def search_subbands_mpi(
                 all_cands.append((val, fi, cy, cx))
                 work[max(0, cy - 32) : cy + 32, max(0, cx - 32) : cx + 32] = 0
 
+            b_msg = ""
+            if use_burst:
+                assert burst_snr_global is not None
+                for bm in ([burst_snr_global[fi], med_snr_global[fi]] if use_split_burst else [burst_snr_global[fi]]):
+                    if edge_pad > 0:
+                        bm[:edge_pad, :] = 0
+                        bm[-edge_pad:, :] = 0
+                        bm[:, :edge_pad] = 0
+                        bm[:, -edge_pad:] = 0
+                    if pb_mask is not None:
+                        bm[pb_mask] = 0
+                    if cont_mask is not None:
+                        bm[cont_mask] = 0
+                if use_split_burst:
+                    b_msg = f" | max_short={float(np.max(burst_snr_global[fi])):.2f}σ | max_med={float(np.max(med_snr_global[fi])):.2f}σ"
+                else:
+                    b_msg = f" | max_burst={float(np.max(burst_snr_global[fi])):.2f}σ"
             print(
                 f"[BAND {fi}] io_sum={io_sum_global[fi]:.1f}s | filter_sum={flt_sum_global[fi]:.1f}s | "
-                f"valid_t={int(min_valid_global[fi])}/{n_time} | max_chi2={float(np.max(score_map)):.2f}",
+                f"valid_t={int(min_valid_global[fi])}/{n_time} | max_chi2={float(np.max(score_map)):.2f}{b_msg}",
                 flush=True,
             )
 
         all_cands.sort(reverse=True)
-        top: list[tuple[float, int, int, int, set[int]]] = []
+        # [chi2, fi, cy, cx, hit_set, burst_snr, burst_w, burst_t, trigger]
+        top: list[list[object]] = []
         for score, fi, cy, cx in all_cands:
             matched = False
             for entry in top:
-                if abs(cy - entry[2]) <= 16 and abs(cx - entry[3]) <= 16:
-                    entry[4].add(fi)
+                if abs(cy - int(entry[2])) <= 16 and abs(cx - int(entry[3])) <= 16:
+                    entry[4].add(fi)  # type: ignore[union-attr]
                     matched = True
                     break
             if not matched and len(top) < n_cands:
-                top.append((score, fi, cy, cx, {fi}))
+                bs = float(burst_snr_global[fi, cy, cx]) if use_burst else 0.0
+                bw = int(burst_w_global[fi, cy, cx]) if use_burst else 0
+                bt = int(burst_t_global[fi, cy, cx]) if use_burst else -1
+                if use_split_burst and float(med_snr_global[fi, cy, cx]) > bs:
+                    bs = float(med_snr_global[fi, cy, cx])
+                    bw = int(med_w_global[fi, cy, cx])
+                    bt = int(med_t_global[fi, cy, cx])
+                top.append([score, fi, cy, cx, {fi}, bs, bw, bt, "chi2"])
+
+        if use_burst:
+            assert burst_snr_global is not None and burst_t_global is not None and burst_w_global is not None
+            n_b_keep = n_cands if n_burst_cands is None else max(0, int(n_burst_cands))
+
+            def _extract_burst_pool(snr_map, w_map, t_map, limit: int) -> list[list[object]]:
+                if limit <= 0:
+                    return []
+                per_band_b = max(20, 2 * limit)
+                peaks: list[tuple[float, int, int, int, int, int]] = []
+                for fi_b in range(n_freq):
+                    bwork = snr_map[fi_b].copy()
+                    for _ in range(per_band_b):
+                        idx_b = int(np.argmax(bwork))
+                        cy_b, cx_b = divmod(idx_b, nx)
+                        val_b = float(bwork[cy_b, cx_b])
+                        if val_b <= 0:
+                            break
+                        peaks.append((val_b, fi_b, cy_b, cx_b, int(w_map[fi_b, cy_b, cx_b]), int(t_map[fi_b, cy_b, cx_b])))
+                        bwork[max(0, cy_b - 32) : cy_b + 32, max(0, cx_b - 32) : cx_b + 32] = 0
+                peaks.sort(reverse=True)
+                pool: list[list[object]] = []
+                for bsnr_p, fi_p, cy_p, cx_p, bw_p, bt_p in peaks:
+                    hit_p = False
+                    for e in pool:
+                        if abs(cy_p - int(e[2])) <= 16 and abs(cx_p - int(e[3])) <= 16:
+                            e[4].add(fi_p)  # type: ignore[union-attr]
+                            hit_p = True
+                            break
+                    if not hit_p and len(pool) < limit:
+                        pool.append([float(chi2_global[fi_p, cy_p, cx_p]), fi_p, cy_p, cx_p, {fi_p}, bsnr_p, bw_p, bt_p, "burst"])
+                return pool
+
+            if use_split_burst:
+                n_short = max(1, int(math.ceil(0.6 * n_b_keep))) if n_b_keep > 0 else 0
+                n_med = max(0, n_b_keep - n_short)
+                burst_top = _extract_burst_pool(burst_snr_global, burst_w_global, burst_t_global, n_short)
+                med_top = _extract_burst_pool(med_snr_global, med_w_global, med_t_global, n_med)
+                for mentry in med_top:
+                    if not any(abs(int(mentry[2]) - int(e[2])) <= 16 and abs(int(mentry[3]) - int(e[3])) <= 16 for e in burst_top):
+                        burst_top.append(mentry)
+            else:
+                burst_top = _extract_burst_pool(burst_snr_global, burst_w_global, burst_t_global, n_b_keep)
+
+            for bentry in burst_top:
+                merged = False
+                for entry in top:
+                    if abs(int(bentry[2]) - int(entry[2])) <= 16 and abs(int(bentry[3]) - int(entry[3])) <= 16:
+                        entry[4].update(bentry[4])  # type: ignore[union-attr]
+                        if float(bentry[5]) > float(entry[5]):
+                            entry[5], entry[6], entry[7] = bentry[5], bentry[6], bentry[7]
+                        entry[8] = "both"
+                        merged = True
+                        break
+                if not merged:
+                    top.append(bentry)
 
         cand_meta = []
-        for r, (score, fi, cy, cx, hit_set) in enumerate(top, 1):
+        for r, entry in enumerate(top, 1):
+            score, fi, cy, cx, hit_set, bsnr, bw, bt, trig = entry
             if cel_wcs is not None:
-                sky = cel_wcs.pixel_to_world(cx, cy)
+                sky = cel_wcs.pixel_to_world(int(cx), int(cy))
                 coord_str = sky.to_string("hmsdms", precision=1)
                 ra_deg, dec_deg = float(sky.ra.deg), float(sky.dec.deg)
             else:
                 coord_str = "N/A"
                 ra_deg, dec_deg = np.nan, np.nan
-            cand_meta.append((r, score, fi, len(hit_set), cy, cx, coord_str, ra_deg, dec_deg))
+            cand_meta.append((r, float(score), int(fi), len(hit_set), int(cy), int(cx), coord_str, ra_deg, dec_deg, float(bsnr), int(bw), int(bt), str(trig)))
 
         if plot_dir is not None and cand_meta:
             plot_dir.mkdir(parents=True, exist_ok=True)
@@ -642,13 +922,19 @@ def search_subbands_mpi(
         my_coords = [(c[4], c[5]) for c in my_cands]
         local_cuts, _, local_cut_retries = _fetch_cutouts(my_coords)
         for c, cut in zip(my_cands, local_cuts):
-            r, score, fi, bands_hit, cy, cx, coord_str, ra_deg, dec_deg = c
+            r, score, fi, bands_hit, cy, cx, coord_str, ra_deg, dec_deg, bsnr, bw, bt, trig = c
             dyn_spec = cut[:, :, half, half]
             valid_b = band_good_t[fi]
-            peak_t = int(np.argmax(np.where(valid_b, np.abs(dyn_spec[:, fi]), -1.0)))
+            if trig in ("burst", "both") and 0 <= bt < n_time:
+                lo, hi = max(0, bt - max(1, bw)), min(n_time, bt + max(1, bw) + 1)
+                win = np.where(valid_b[lo:hi], dyn_spec[lo:hi, fi], -np.inf)
+                peak_t = lo + int(np.argmax(win)) if np.isfinite(win).any() else bt
+            else:
+                peak_t = int(np.argmax(np.where(valid_b, np.abs(dyn_spec[:, fi]), -1.0)))
             peak_flux = float(dyn_spec[peak_t, fi])
+            stamp_snr, ring_ext_frac = _compute_cutout_spatial_metrics(cut, fi, peak_t, valid_b, half, bw, trig)
             local_records.append(
-                (r, score, fi, bands_hit, cy, cx, coord_str, ra_deg, dec_deg, peak_t, peak_flux, cut.nbytes, cut.shape)
+                (r, score, fi, bands_hit, cy, cx, coord_str, ra_deg, dec_deg, peak_t, peak_flux, cut.nbytes, cut.shape, bsnr, bw, bt, trig, stamp_snr, ring_ext_frac)
             )
     comm.Barrier()
     t_cuts = time.perf_counter() - tc0
@@ -656,10 +942,11 @@ def search_subbands_mpi(
     tp0 = time.perf_counter()
     if plot_dir is not None and my_cands:
         for rec, cut in zip(local_records, local_cuts):
-            r, score, fi, bands_hit, cy, cx, coord_str, _, _, peak_t, peak_flux, _, _ = rec
+            r, score, fi, bands_hit, cy, cx, coord_str, _, _, peak_t, peak_flux, _, _, bsnr, bw, bt, trig, _, _ = rec
             out_png = plot_dir / f"cand_{r:02d}_b{fi}_y{cy}_x{cx}.png"
             _save_candidate_plot(
-                out_png, r, fi, bands_hit, cy, cx, coord_str, score, peak_t, peak_flux, cut, band_good_t, half, band_labels
+                out_png, r, fi, bands_hit, cy, cx, coord_str, score, peak_t, peak_flux, cut, band_good_t, half, band_labels,
+                burst_snr=bsnr, burst_w=bw, trigger=trig,
             )
     comm.Barrier()
     t_plots = time.perf_counter() - tp0
@@ -691,32 +978,50 @@ def search_subbands_mpi(
     )
 
     print("\nTop Fast / Sub-Band Transient Candidates:")
-    print(
-        f"{'Rank':>4} | {'Band':>4} | {'Hits':>4} | {'Y':>5} | {'X':>5} | "
-        f"{'RA / Dec (ICRS)':<27} | {'Chi2':>7} | {'Peak (mJy/b)':>12} | {'Peak t':>6}"
-    )
+    if use_burst:
+        print(
+            f"{'Rank':>4} | {'Trig':<5} | {'Band':>4} | {'Hits':>4} | {'Y':>5} | {'X':>5} | "
+            f"{'RA / Dec (ICRS)':<27} | {'Chi2':>6} | {'Burst':>6} | {'W':>3} | {'Peak (mJy/b)':>12} | {'Peak t':>6}"
+        )
+    else:
+        print(
+            f"{'Rank':>4} | {'Band':>4} | {'Hits':>4} | {'Y':>5} | {'X':>5} | "
+            f"{'RA / Dec (ICRS)':<27} | {'Chi2':>7} | {'Peak (mJy/b)':>12} | {'Peak t':>6}"
+        )
 
     csv_rows: list[dict[str, object]] = []
-    for r, score, fi, bands_hit, cy, cx, coord_str, ra_deg, dec_deg, peak_t, peak_flux, _, _ in all_records:
-        print(
-            f"{r:4d} | {fi:4d} | {bands_hit:>2d}/{n_freq:<1d} | {cy:5d} | {cx:5d} | "
-            f"{coord_str:<27} | {score:7.2f} | {peak_flux * 1e3:12.2f} | {peak_t:6d}"
-        )
-        csv_rows.append(
-            {
-                "rank": r,
-                "subband": fi,
-                "bands_hit": bands_hit,
-                "y": cy,
-                "x": cx,
-                "ra_deg": ra_deg,
-                "dec_deg": dec_deg,
-                "coord_icrs": coord_str,
-                "chi2": score,
-                "peak_flux_mjy": peak_flux * 1e3,
-                "peak_t_idx": peak_t,
-            }
-        )
+    for r, score, fi, bands_hit, cy, cx, coord_str, ra_deg, dec_deg, peak_t, peak_flux, _, _, bsnr, bw, bt, trig, stamp_snr, ring_ext_frac in all_records:
+        if use_burst:
+            print(
+                f"{r:4d} | {trig:<5} | {fi:4d} | {bands_hit:>2d}/{n_freq:<1d} | {cy:5d} | {cx:5d} | "
+                f"{coord_str:<27} | {score:6.2f} | {bsnr:5.1f}σ | {bw:3d} | {peak_flux * 1e3:12.2f} | {peak_t:6d}"
+            )
+        else:
+            print(
+                f"{r:4d} | {fi:4d} | {bands_hit:>2d}/{n_freq:<1d} | {cy:5d} | {cx:5d} | "
+                f"{coord_str:<27} | {score:7.2f} | {peak_flux * 1e3:12.2f} | {peak_t:6d}"
+            )
+        row: dict[str, object] = {
+            "rank": r,
+            "subband": fi,
+            "bands_hit": bands_hit,
+            "y": cy,
+            "x": cx,
+            "ra_deg": ra_deg,
+            "dec_deg": dec_deg,
+            "coord_icrs": coord_str,
+            "chi2": score,
+            "peak_flux_mjy": peak_flux * 1e3,
+            "peak_t_idx": peak_t,
+            "stamp_snr": round(stamp_snr, 2),
+            "ring_ext_frac": round(ring_ext_frac, 4),
+        }
+        if use_burst:
+            row["burst_snr"] = bsnr
+            row["burst_width"] = bw
+            row["burst_t_idx"] = bt
+            row["trigger"] = trig
+        csv_rows.append(row)
 
     if plot_dir is not None:
         csv_path = plot_dir / "candidates.csv"
@@ -755,6 +1060,8 @@ def main() -> None:
     p.add_argument("--io-only", action="store_true", help="Benchmark tile reads only (skip VASTER Filter and cutouts)")
     p.add_argument("--cutouts-only", action="store_true", help="Benchmark 4D cutouts only from --coords-csv")
     p.add_argument("--coords-csv", type=Path, default=None, help="candidates.csv path for --cutouts-only")
+    p.add_argument("--burst-widths", type=str, default="", help="Comma-separated boxcar widths in frames (e.g. 1,3,6,18,36)")
+    p.add_argument("--burst-candidates", type=int, default=None, help="Max additional burst-triggered candidates (default: --candidates)")
     args = p.parse_args()
 
     if args.io_only and args.cutouts_only:
@@ -801,6 +1108,8 @@ def main() -> None:
             io_only=args.io_only,
             cutouts_only=args.cutouts_only,
             coords_csv=args.coords_csv,
+            burst_widths=_parse_burst_widths(args.burst_widths),
+            n_burst_cands=args.burst_candidates,
         )
     finally:
         if store is not None and hasattr(store, "close"):

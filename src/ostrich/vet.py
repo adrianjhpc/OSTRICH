@@ -335,8 +335,10 @@ def _classify_row(
     radio_match: str,
     gaia_match: str,
     simbad_match: str,
+    burst_snr: float = 0.0,
+    min_burst_snr: float = 7.5,
 ) -> str:
-    if chi2 < min_chi2:
+    if chi2 < min_chi2 and burst_snr < min_burst_snr:
         return "NOISE_FLOOR"
     if radio_match:
         return "KNOWN_RADIO_VAR"
@@ -344,6 +346,10 @@ def _classify_row(
         return "ARTIFACT_EDGE"
     if "CLUSTER_SPOKE" in flags:
         return "ARTIFACT_SPOKE"
+    if "NEGATIVE_PEAK" in flags:
+        return "ARTIFACT_NEGATIVE"
+    if "EXTENDED_OR_SPOKE" in flags:
+        return "ARTIFACT_EXTENDED"
     if gaia_match or simbad_match:
         return "STELLAR_OR_KNOWN"
     return "TRANSIENT_ALERT"
@@ -354,6 +360,8 @@ def vet_results_dir(
     telescope: str | None = None,
     online: bool = True,
     min_chi2: float | None = None,
+    min_burst_snr: float | None = None,
+    reject_negative_peak: bool | None = None,
     edge_warn_px: int = 384,
     cluster_radius_arcmin: float = 8.0,
     radio_radius_arcsec: float = 15.0,
@@ -376,6 +384,12 @@ def vet_results_dir(
     nx = int(prof.stage1.get("nx", 3584))
     cell_arcsec = float(prof.stage1.get("cell_arcsec", 2.0))
     chi2_thresh = float(min_chi2 if min_chi2 is not None else prof.stage2.get("min_chi2", 3.5))
+    burst_thresh = float(min_burst_snr if min_burst_snr is not None else prof.stage2.get("min_burst_snr", 7.5))
+    reject_neg = bool(
+        reject_negative_peak
+        if reject_negative_peak is not None
+        else prof.stage2.get("reject_negative_peak", True)
+    )
 
     with cand_csv.open("r", newline="") as f:
         rows = list(csv.DictReader(f))
@@ -434,6 +448,13 @@ def vet_results_dir(
         y = int(float(r["y"]))
         x = int(float(r["x"]))
         chi2 = float(r["chi2"])
+        burst_snr = float(r.get("burst_snr") or 0.0)
+        raw_peak = r.get("peak_flux_mjy")
+        peak_flux_mjy = float(raw_peak) if raw_peak not in (None, "") else 0.0
+        raw_ssnr = r.get("stamp_snr")
+        stamp_snr = float(raw_ssnr) if raw_ssnr not in (None, "") else None
+        raw_ext = r.get("ring_ext_frac")
+        ring_ext_frac = float(raw_ext) if raw_ext not in (None, "") else None
         bands_hit = int(float(r["bands_hit"]))
 
         edge_dist_px = min(x, nx - 1 - x, y, ny - 1 - y)
@@ -443,6 +464,14 @@ def vet_results_dir(
         flags: list[str] = []
         if chi2 < chi2_thresh:
             flags.append("LOW_CHI2")
+        if burst_snr >= burst_thresh:
+            flags.append("BURST_HIT")
+        if reject_neg and peak_flux_mjy < 0.0:
+            flags.append("NEGATIVE_PEAK")
+        if (ring_ext_frac is not None and ring_ext_frac >= 0.03) or (
+            stamp_snr is not None and burst_snr >= burst_thresh and stamp_snr < 4.0
+        ):
+            flags.append("EXTENDED_OR_SPOKE")
         if edge_dist_px < edge_warn_px:
             flags.append("EDGE_ZONE")
         if cluster_n >= 3:
@@ -456,7 +485,7 @@ def vet_results_dir(
         bn = bright_nearby.get(i, "")
         gm = gaia_matches.get(i, "")
         sm = simbad_matches.get(i, "")
-        verdict = _classify_row(chi2, chi2_thresh, flags, rm, gm, sm)
+        verdict = _classify_row(chi2, chi2_thresh, flags, rm, gm, sm, burst_snr=burst_snr, min_burst_snr=burst_thresh)
         if verdict in ("TRANSIENT_ALERT", "STELLAR_OR_KNOWN"):
             n_alerts += 1
 
@@ -493,29 +522,51 @@ def vet_results_dir(
         "KNOWN_RADIO_VAR",
         "ARTIFACT_SPOKE",
         "ARTIFACT_EDGE",
+        "ARTIFACT_NEGATIVE",
+        "ARTIFACT_EXTENDED",
         "NOISE_FLOOR",
     )
     top_verdict = next((p for p in priority if verdict_counts.get(p, 0) > 0), vetted_rows[0]["verdict"])
 
+    has_burst = any("burst_snr" in vr for vr in vetted_rows)
+    hdr_cols = (
+        "| Rank | Coord (ICRS) | Chi2 | BurstSNR | W(f) | Peak(mJy) | Hits | Edge(px) | Clust | Verdict | Radio / Optical / SIMBAD Matches | Flags |"
+        if has_burst
+        else "| Rank | Coord (ICRS) | Chi2 | Peak(mJy) | Hits | Edge(px) | Clust | Verdict | Radio / Optical / SIMBAD Matches | Flags |"
+    )
+    sep_cols = (
+        "| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- | :--- |"
+        if has_burst
+        else "| ---: | :--- | ---: | ---: | ---: | ---: | ---: | :--- | :--- | :--- |"
+    )
     md_lines = [
         f"# OSTRICH Candidate Vetting Report — `{scan_key}`",
         "",
-        f"- **Telescope profile:** `{telescope}` (`{nx}x{ny}`, `min_chi2={chi2_thresh:.2f}`, `edge_warn_px={edge_warn_px}`)",
+        f"- **Telescope profile:** `{telescope}` (`{nx}x{ny}`, `min_chi2={chi2_thresh:.2f}`, `min_burst_snr={burst_thresh:.1f}σ`, `reject_neg={reject_neg}`, `edge_warn_px={edge_warn_px}`)",
         f"- **Catalog queries:** `{online_status}`",
         f"- **High-priority alerts:** **{n_alerts}** / {len(vetted_rows)} candidates",
         "- **Verdict breakdown:** " + ", ".join(f"`{k}`={v}" for k, v in sorted(verdict_counts.items())),
         "",
-        "| Rank | Coord (ICRS) | Chi2 | Hits | Edge(px) | Clust | Verdict | Radio / Optical / SIMBAD Matches | Flags |",
-        "| ---: | :--- | ---: | ---: | ---: | ---: | :--- | :--- | :--- |",
+        hdr_cols,
+        sep_cols,
     ]
     for vr in vetted_rows:
         matches = " ; ".join(
             m for m in (vr["radio_match"], vr["gaia_match"], vr["simbad_match"], vr["bright_nearby"]) if m
         ) or "-"
-        md_lines.append(
-            f"| {vr['rank']} | `{vr['coord_icrs']}` | {float(vr['chi2']):.2f} | {vr['bands_hit']} | "
-            f"{vr['edge_dist_px']} | {vr['cluster_n']} | **{vr['verdict']}** | {matches} | {vr['flags'] or '-'} |"
-        )
+        pk = float(vr.get("peak_flux_mjy") or 0.0)
+        if has_burst:
+            bs = float(vr.get("burst_snr") or 0.0)
+            bw = int(float(vr.get("burst_width") or 0))
+            md_lines.append(
+                f"| {vr['rank']} | `{vr['coord_icrs']}` | {float(vr['chi2']):.2f} | {bs:.1f}σ | {bw} | {pk:+.2f} | {vr['bands_hit']} | "
+                f"{vr['edge_dist_px']} | {vr['cluster_n']} | **{vr['verdict']}** | {matches} | {vr['flags'] or '-'} |"
+            )
+        else:
+            md_lines.append(
+                f"| {vr['rank']} | `{vr['coord_icrs']}` | {float(vr['chi2']):.2f} | {pk:+.2f} | {vr['bands_hit']} | "
+                f"{vr['edge_dist_px']} | {vr['cluster_n']} | **{vr['verdict']}** | {matches} | {vr['flags'] or '-'} |"
+            )
     out_md = results_dir / "vet_summary.md"
     out_md.write_text("\n".join(md_lines) + "\n")
 

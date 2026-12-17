@@ -98,6 +98,8 @@ S2_ARGS+=(--edge-pad "$PROF_S2_EDGE_PAD_PX")
 S2_ARGS+=(--max-radius-px "$PROF_S2_MAX_RADIUS_PX")
 S2_ARGS+=(--workers "$PROF_HPC_S2_WPR")
 S2_ARGS+=(--candidates "$PROF_S2_MAX_CANDIDATES")
+BURST_WIDTHS="${OSTRICH_BURST_WIDTHS-1,3,6,18,36}"
+if [[ -n "$BURST_WIDTHS" ]]; then S2_ARGS+=(--burst-widths "$BURST_WIDTHS"); fi
 
 t_all0=$(date +%s)
 

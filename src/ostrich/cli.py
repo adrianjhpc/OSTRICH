@@ -388,6 +388,8 @@ def cmd_vet(args: argparse.Namespace) -> None:
             telescope=args.telescope,
             online=not args.offline,
             min_chi2=args.min_chi2,
+            min_burst_snr=args.min_burst_snr,
+            reject_negative_peak=not args.allow_negative,
             edge_warn_px=args.edge_warn_px,
             radio_radius_arcsec=args.radio_radius,
             opt_radius_arcsec=args.opt_radius,
@@ -491,6 +493,8 @@ def main() -> None:
     p_vet.add_argument("--telescope", default=None, help="Override telescope profile (auto-inferred from path)")
     p_vet.add_argument("--offline", action="store_true", help="Run fast local geometric/statistical triage only (no network)")
     p_vet.add_argument("--min-chi2", type=float, default=None, help="Override profile chi2 threshold")
+    p_vet.add_argument("--min-burst-snr", type=float, default=None, help="Override detrended burst SNR threshold (default: 7.5)")
+    p_vet.add_argument("--allow-negative", action="store_true", help="Allow strictly negative peak_flux_mjy < 0 candidates to trigger alerts (e.g. Stokes V)")
     p_vet.add_argument("--edge-warn-px", type=int, default=384, help="Border margin in pixels for EDGE_ZONE flag")
     p_vet.add_argument("--radio-radius", type=float, default=15.0, help="Radio catalog match radius in arcsec")
     p_vet.add_argument("--opt-radius", type=float, default=5.0, help="Gaia DR3 match radius in arcsec")

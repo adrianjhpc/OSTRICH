@@ -101,7 +101,7 @@ def update_scan(
             cands = list(csv.DictReader(f))
         fields["n_candidates"] = len(cands)
         if cands:
-            fields["max_chi2"] = float(cands[0]["chi2"])
+            fields["max_chi2"] = max(float(c["chi2"]) for c in cands)
             fields["top_coord"] = cands[0]["coord_icrs"]
 
     cols = ", ".join(f"{k}=?" for k in fields)
