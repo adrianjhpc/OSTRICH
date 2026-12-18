@@ -143,8 +143,8 @@ def _compute_cutout_spatial_metrics(
     half: int,
     burst_w: int,
     trig: str,
-) -> tuple[float, float]:
-    """Return (stamp_snr, ring_ext_frac) from burst-averaged or peak-frame 2D cutout."""
+) -> tuple[float, float, float]:
+    """Return (stamp_snr, ring_ext_frac, max_ray_frac) from burst-averaged or peak-frame 2D cutout."""
     n_time = cut.shape[0]
     if trig in ("burst", "both") and burst_w > 1:
         lo = max(0, peak_t - burst_w // 2)
@@ -157,19 +157,102 @@ def _compute_cutout_spatial_metrics(
 
     ny_c, nx_c = stamp.shape
     yy, xx = np.ogrid[:ny_c, :nx_c]
-    rr2 = (yy - half) ** 2 + (xx - half) ** 2
-    ann = stamp[(rr2 >= 16 * 16) & (rr2 <= 56 * 56)]
+    dy = yy - half
+    dx = xx - half
+    rr2 = dy * dy + dx * dx
+    r_ann_hi = min(56, max(20, half - 2))
+    ann = stamp[(rr2 >= 16 * 16) & (rr2 <= r_ann_hi * r_ann_hi)]
     ann = ann[np.isfinite(ann)]
     if ann.size < 16 or not np.isfinite(stamp[half, half]):
-        return 0.0, 1.0
+        return 0.0, 1.0, 1.0
     med = float(np.median(ann))
     mad = 1.4826 * float(np.median(np.abs(ann - med)))
     amp = float(stamp[half, half]) - med
     stamp_snr = amp / mad if mad > 0 else 0.0
-    ring = stamp[(rr2 >= 14 * 14) & (rr2 <= 44 * 44)]
+    r_ring_hi = min(44, max(18, half - 2))
+    ring = stamp[(rr2 >= 14 * 14) & (rr2 <= r_ring_hi * r_ring_hi)]
     ring = ring[np.isfinite(ring)] - med
-    ring_ext_frac = float(np.mean(ring >= 0.5 * amp)) if (amp > 0 and ring.size > 0) else 1.0
-    return stamp_snr, ring_ext_frac
+    if amp <= 0 or ring.size == 0:
+        return stamp_snr, 1.0, 1.0
+    ring_ext_frac = float(np.mean(ring >= 0.5 * amp))
+
+    r_ray_hi = min(48, max(18, half - 2))
+    ray_mask = (rr2 >= 14 * 14) & (rr2 <= r_ray_hi * r_ray_hi) & np.isfinite(stamp)
+    ray_vals = stamp[ray_mask] - med
+    if ray_vals.size == 0:
+        return stamp_snr, ring_ext_frac, 1.0
+    theta_ray = np.arctan2(
+        np.broadcast_to(dy, stamp.shape)[ray_mask],
+        np.broadcast_to(dx, stamp.shape)[ray_mask],
+    ) % np.pi
+    half_sec = math.radians(5.0)
+    best_ray_mean = -1e9
+    for deg in range(0, 180, 5):
+        c = math.radians(deg)
+        d = np.abs(theta_ray - c)
+        d = np.minimum(d, np.pi - d)
+        sel_r = d <= half_sec
+        if np.any(sel_r):
+            m_val = float(np.mean(ray_vals[sel_r]))
+            if m_val > best_ray_mean:
+                best_ray_mean = m_val
+    max_ray_frac = best_ray_mean / amp if best_ray_mean > -1e8 else 0.0
+    return stamp_snr, ring_ext_frac, max_ray_frac
+
+
+def _count_coincident_bands(
+    cut: np.ndarray,
+    peak_t: int,
+    band_good_t: np.ndarray,
+    half: int,
+    burst_w: int,
+    trig: str,
+    snr_thresh: float = 3.5,
+) -> int:
+    """Count sub-bands simultaneously exceeding snr_thresh in the burst window at center pixel."""
+    n_time, n_freq = cut.shape[0], cut.shape[1]
+    w = max(1, burst_w) if trig in ("burst", "both") else 1
+    lo = max(0, peak_t - w // 2)
+    hi = min(n_time, lo + w)
+    lo = max(0, hi - w)
+    bg_pad = max(12, w)
+    coinc = 0
+    for b in range(n_freq):
+        lc = cut[:, b, half, half]
+        vb = band_good_t[b] & np.isfinite(lc)
+        on_mask = vb[lo:hi]
+        n_on = int(np.sum(on_mask))
+        if n_on == 0:
+            continue
+        loc_lo, loc_hi = max(0, lo - 150), min(n_time, hi + 150)
+        bg_idx = np.zeros(n_time, dtype=bool)
+        bg_idx[loc_lo:loc_hi] = vb[loc_lo:loc_hi]
+        bg_idx[lo:hi] = False
+        if int(np.sum(bg_idx)) < 24:
+            bg_idx = vb.copy()
+            bg_idx[lo:hi] = False
+        if int(np.sum(bg_idx)) < 8:
+            continue
+        bg_vals = lc[bg_idx]
+        med = float(np.median(bg_vals))
+        mad = 1.4826 * float(np.median(np.abs(bg_vals - med)))
+        if mad <= 0:
+            continue
+        on_mean = float(np.mean(lc[lo:hi][on_mask]))
+        z_plain = (on_mean - med) / (mad / math.sqrt(n_on))
+        fl_mask = np.zeros(n_time, dtype=bool)
+        fl_mask[max(0, lo - bg_pad) : lo] = vb[max(0, lo - bg_pad) : lo]
+        fl_mask[hi : min(n_time, hi + bg_pad)] = vb[hi : min(n_time, hi + bg_pad)]
+        n_fl = int(np.sum(fl_mask))
+        if n_fl >= 6:
+            fl_mean = float(np.mean(lc[fl_mask]))
+            z_det = (on_mean - fl_mean) / (mad * math.sqrt(1.0 / n_on + 1.0 / n_fl))
+            z_band = min(z_plain, z_det)
+        else:
+            z_band = z_plain
+        if z_band >= snr_thresh:
+            coinc += 1
+    return coinc
 
 
 def _fast_chisquare_gemm(
@@ -857,7 +940,8 @@ def search_subbands_mpi(
                     hit_p = False
                     for e in pool:
                         if abs(cy_p - int(e[2])) <= 16 and abs(cx_p - int(e[3])) <= 16:
-                            e[4].add(fi_p)  # type: ignore[union-attr]
+                            if abs(bt_p - int(e[7])) <= max(bw_p, int(e[6]), 6):
+                                e[4].add(fi_p)  # type: ignore[union-attr]
                             hit_p = True
                             break
                     if not hit_p and len(pool) < limit:
@@ -879,7 +963,8 @@ def search_subbands_mpi(
                 merged = False
                 for entry in top:
                     if abs(int(bentry[2]) - int(entry[2])) <= 16 and abs(int(bentry[3]) - int(entry[3])) <= 16:
-                        entry[4].update(bentry[4])  # type: ignore[union-attr]
+                        if int(entry[7]) >= 0 and abs(int(bentry[7]) - int(entry[7])) <= max(int(bentry[6]), int(entry[6]), 6):
+                            entry[4].update(bentry[4])  # type: ignore[union-attr]
                         if float(bentry[5]) > float(entry[5]):
                             entry[5], entry[6], entry[7] = bentry[5], bentry[6], bentry[7]
                         entry[8] = "both"
@@ -932,9 +1017,10 @@ def search_subbands_mpi(
             else:
                 peak_t = int(np.argmax(np.where(valid_b, np.abs(dyn_spec[:, fi]), -1.0)))
             peak_flux = float(dyn_spec[peak_t, fi])
-            stamp_snr, ring_ext_frac = _compute_cutout_spatial_metrics(cut, fi, peak_t, valid_b, half, bw, trig)
+            stamp_snr, ring_ext_frac, max_ray_frac = _compute_cutout_spatial_metrics(cut, fi, peak_t, valid_b, half, bw, trig)
+            coinc_bands = _count_coincident_bands(cut, peak_t, band_good_t, half, bw, trig)
             local_records.append(
-                (r, score, fi, bands_hit, cy, cx, coord_str, ra_deg, dec_deg, peak_t, peak_flux, cut.nbytes, cut.shape, bsnr, bw, bt, trig, stamp_snr, ring_ext_frac)
+                (r, score, fi, bands_hit, cy, cx, coord_str, ra_deg, dec_deg, peak_t, peak_flux, cut.nbytes, cut.shape, bsnr, bw, bt, trig, stamp_snr, ring_ext_frac, max_ray_frac, coinc_bands)
             )
     comm.Barrier()
     t_cuts = time.perf_counter() - tc0
@@ -942,7 +1028,7 @@ def search_subbands_mpi(
     tp0 = time.perf_counter()
     if plot_dir is not None and my_cands:
         for rec, cut in zip(local_records, local_cuts):
-            r, score, fi, bands_hit, cy, cx, coord_str, _, _, peak_t, peak_flux, _, _, bsnr, bw, bt, trig, _, _ = rec
+            r, score, fi, bands_hit, cy, cx, coord_str, _, _, peak_t, peak_flux, _, _, bsnr, bw, bt, trig, _, _, _, _ = rec
             out_png = plot_dir / f"cand_{r:02d}_b{fi}_y{cy}_x{cx}.png"
             _save_candidate_plot(
                 out_png, r, fi, bands_hit, cy, cx, coord_str, score, peak_t, peak_flux, cut, band_good_t, half, band_labels,
@@ -990,7 +1076,7 @@ def search_subbands_mpi(
         )
 
     csv_rows: list[dict[str, object]] = []
-    for r, score, fi, bands_hit, cy, cx, coord_str, ra_deg, dec_deg, peak_t, peak_flux, _, _, bsnr, bw, bt, trig, stamp_snr, ring_ext_frac in all_records:
+    for r, score, fi, bands_hit, cy, cx, coord_str, ra_deg, dec_deg, peak_t, peak_flux, _, _, bsnr, bw, bt, trig, stamp_snr, ring_ext_frac, max_ray_frac, coinc_bands in all_records:
         if use_burst:
             print(
                 f"{r:4d} | {trig:<5} | {fi:4d} | {bands_hit:>2d}/{n_freq:<1d} | {cy:5d} | {cx:5d} | "
@@ -1015,6 +1101,8 @@ def search_subbands_mpi(
             "peak_t_idx": peak_t,
             "stamp_snr": round(stamp_snr, 2),
             "ring_ext_frac": round(ring_ext_frac, 4),
+            "max_ray_frac": round(max_ray_frac, 4),
+            "coinc_bands": coinc_bands,
         }
         if use_burst:
             row["burst_snr"] = bsnr

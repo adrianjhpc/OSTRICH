@@ -455,6 +455,10 @@ def vet_results_dir(
         stamp_snr = float(raw_ssnr) if raw_ssnr not in (None, "") else None
         raw_ext = r.get("ring_ext_frac")
         ring_ext_frac = float(raw_ext) if raw_ext not in (None, "") else None
+        raw_ray = r.get("max_ray_frac")
+        max_ray_frac = float(raw_ray) if raw_ray not in (None, "") else None
+        raw_coinc = r.get("coinc_bands")
+        coinc_bands = int(float(raw_coinc)) if raw_coinc not in (None, "") else None
         bands_hit = int(float(r["bands_hit"]))
 
         edge_dist_px = min(x, nx - 1 - x, y, ny - 1 - y)
@@ -468,15 +472,20 @@ def vet_results_dir(
             flags.append("BURST_HIT")
         if reject_neg and peak_flux_mjy < 0.0:
             flags.append("NEGATIVE_PEAK")
-        if (ring_ext_frac is not None and ring_ext_frac >= 0.03) or (
-            stamp_snr is not None and burst_snr >= burst_thresh and stamp_snr < 4.0
+        is_ray_spoke = max_ray_frac is not None and max_ray_frac >= 0.16
+        if is_ray_spoke:
+            flags.append("RAY_SPOKE")
+        if (
+            is_ray_spoke
+            or (ring_ext_frac is not None and ring_ext_frac >= 0.03)
+            or (stamp_snr is not None and burst_snr >= burst_thresh and stamp_snr < 4.0)
         ):
             flags.append("EXTENDED_OR_SPOKE")
         if edge_dist_px < edge_warn_px:
             flags.append("EDGE_ZONE")
         if cluster_n >= 3:
             flags.append("CLUSTER_SPOKE")
-        if bands_hit >= 2:
+        if (coinc_bands >= 2) if coinc_bands is not None else (bands_hit >= 2):
             flags.append("MULTI_BAND")
         if i in bright_nearby:
             flags.append("NEAR_BRIGHT_RADIO")
@@ -529,16 +538,16 @@ def vet_results_dir(
     top_verdict = next((p for p in priority if verdict_counts.get(p, 0) > 0), vetted_rows[0]["verdict"])
 
     has_burst = any("burst_snr" in vr for vr in vetted_rows)
-    hdr_cols = (
-        "| Rank | Coord (ICRS) | Chi2 | BurstSNR | W(f) | Peak(mJy) | Hits | Edge(px) | Clust | Verdict | Radio / Optical / SIMBAD Matches | Flags |"
-        if has_burst
-        else "| Rank | Coord (ICRS) | Chi2 | Peak(mJy) | Hits | Edge(px) | Clust | Verdict | Radio / Optical / SIMBAD Matches | Flags |"
-    )
-    sep_cols = (
-        "| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- | :--- |"
-        if has_burst
-        else "| ---: | :--- | ---: | ---: | ---: | ---: | ---: | :--- | :--- | :--- |"
-    )
+    has_ray = has_burst and any("max_ray_frac" in vr for vr in vetted_rows)
+    if has_ray:
+        hdr_cols = "| Rank | Coord (ICRS) | Chi2 | BurstSNR | W(f) | Peak(mJy) | Coinc | Ray | Edge(px) | Clust | Verdict | Radio / Optical / SIMBAD Matches | Flags |"
+        sep_cols = "| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- | :--- |"
+    elif has_burst:
+        hdr_cols = "| Rank | Coord (ICRS) | Chi2 | BurstSNR | W(f) | Peak(mJy) | Hits | Edge(px) | Clust | Verdict | Radio / Optical / SIMBAD Matches | Flags |"
+        sep_cols = "| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- | :--- |"
+    else:
+        hdr_cols = "| Rank | Coord (ICRS) | Chi2 | Peak(mJy) | Hits | Edge(px) | Clust | Verdict | Radio / Optical / SIMBAD Matches | Flags |"
+        sep_cols = "| ---: | :--- | ---: | ---: | ---: | ---: | ---: | :--- | :--- | :--- |"
     md_lines = [
         f"# OSTRICH Candidate Vetting Report — `{scan_key}`",
         "",
@@ -555,7 +564,16 @@ def vet_results_dir(
             m for m in (vr["radio_match"], vr["gaia_match"], vr["simbad_match"], vr["bright_nearby"]) if m
         ) or "-"
         pk = float(vr.get("peak_flux_mjy") or 0.0)
-        if has_burst:
+        if has_ray:
+            bs = float(vr.get("burst_snr") or 0.0)
+            bw = int(float(vr.get("burst_width") or 0))
+            cb = int(float(vr.get("coinc_bands") or 0))
+            rf = float(vr.get("max_ray_frac") or 0.0)
+            md_lines.append(
+                f"| {vr['rank']} | `{vr['coord_icrs']}` | {float(vr['chi2']):.2f} | {bs:.1f}σ | {bw} | {pk:+.2f} | {cb} | {rf:.2f} | "
+                f"{vr['edge_dist_px']} | {vr['cluster_n']} | **{vr['verdict']}** | {matches} | {vr['flags'] or '-'} |"
+            )
+        elif has_burst:
             bs = float(vr.get("burst_snr") or 0.0)
             bw = int(float(vr.get("burst_width") or 0))
             md_lines.append(
